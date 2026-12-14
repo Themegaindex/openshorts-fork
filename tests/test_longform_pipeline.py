@@ -353,26 +353,29 @@ def test_save_json_file_temp_name_does_not_grow_with_long_titles(monkeypatch, tm
     assert [entry.name for entry in tmp_path.iterdir()] == [target.name]
 
 
-def _size_limited_ydl(tmp_path, seen, formats_height=2160):
+class _DownloadYDL:
+    def __init__(self, opts):
+        self.opts = opts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+def _size_limited_ydl(tmp_path, formats_height=2160):
     """Fake yt-dlp that skips the 4K format like max_filesize does: no
     exception, only the audio part file is left behind."""
 
-    class FakeYDL:
-        def __init__(self, opts):
-            self.opts = opts
-            seen.append(opts)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
+    class FakeYDL(_DownloadYDL):
         def extract_info(self, url, download):
-            return {"title": "test_video", "formats": [{"height": formats_height, "vcodec": "h264"}]}
+            return {"title": "test_video", "formats": [
+                {"height": h, "vcodec": "h264"} for h in {formats_height, 1080}
+            ]}
 
         def download(self, urls):
-            if "height<=1080" in self.opts["format"]:
+            if formats_height > 1080 and "height<=1080" in self.opts["format"]:
                 (tmp_path / "test_video.mp4").write_bytes(b"merged 1080p video")
             else:
                 (tmp_path / "test_video.f140.m4a").write_bytes(b"audio only")
@@ -386,8 +389,7 @@ def test_youtube_download_over_size_limit_falls_back_instead_of_using_audio(monk
     monkeypatch.setattr(main, "youtube_auth_attempts", lambda: [
         ("anonymous-fallback", {"cookiesfrombrowser": None, "cookiefile": None}),
     ])
-    seen = []
-    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _size_limited_ydl(tmp_path, seen))
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _size_limited_ydl(tmp_path))
 
     path, _ = main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path))
 
@@ -402,10 +404,153 @@ def test_youtube_download_without_video_file_fails_clearly(monkeypatch, tmp_path
         ("anonymous-fallback", {"cookiesfrombrowser": None, "cookiefile": None}),
     ])
     # Only 1080p offered: there is no smaller fallback format to try.
-    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _size_limited_ydl(tmp_path, [], formats_height=1080))
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", _size_limited_ydl(tmp_path, formats_height=1080))
 
     with pytest.raises(main.YouTubeDownloadError, match="download limit"):
         main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path))
+
+
+@pytest.mark.parametrize("size", ["known", "during_transfer", "silent_skip"])
+def test_youtube_resume_uses_smaller_video_when_1080p_exceeds_limit(monkeypatch, tmp_path, size):
+    reporter = _Reporter()
+    monkeypatch.setattr(main, "JOB_REPORTER", reporter)
+    monkeypatch.setenv("OPENSHORTS_MAX_DOWNLOAD_GB", "2")
+    monkeypatch.setattr(main, "youtube_auth_attempts", lambda: [
+        ("anonymous-fallback", {"cookiesfrombrowser": None, "cookiefile": None}),
+    ])
+    limit = 2 * 1024 ** 3
+    partial = tmp_path / "test_video.f399.mp4.part"
+    partial.write_bytes(b"partial 1080p")
+    audio = tmp_path / "test_video.f140.m4a"
+    audio.write_bytes(b"finished audio")
+    attempts = []
+
+    class FakeYDL(_DownloadYDL):
+        def extract_info(self, url, download):
+            return {"title": "test_video", "formats": [
+                {"format_id": "399", "vcodec": "av1", "height": 1080,
+                 "filesize": limit + 1 if size == "known" else None},
+                {"format_id": "398", "vcodec": "av1", "height": 720, "filesize": limit},
+                {"format_id": "140", "vcodec": "none", "acodec": "aac", "filesize": 100},
+            ]}
+
+        def download(self, urls):
+            assert self.opts["max_filesize"] == limit
+            assert self.opts["overwrites"] is False
+            spec = self.opts["format"]
+            if "height<=720" in spec or (size == "known" and f"[filesize<=?{limit}]" in spec):
+                attempts.append("398")
+                (tmp_path / "test_video.mp4").write_bytes(b"merged 720p")
+                return
+            attempts.append("399")
+            if size == "during_transfer":
+                for hook in self.opts["progress_hooks"]:
+                    hook({"status": "downloading", "total_bytes": limit + 1, "downloaded_bytes": 1024})
+                pytest.fail("The transfer should stop as soon as its exact size exceeds the limit")
+            # yt-dlp can return success with only the audio and a partial video.
+            return 0
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    path, _ = main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path), resume=True)
+
+    assert Path(path).read_bytes() == b"merged 720p"
+    assert attempts == (["398"] if size == "known" else ["399", "398"])
+    assert partial.read_bytes() == b"partial 1080p"
+    assert audio.read_bytes() == b"finished audio"
+    assert any(kind == "warning" and "720p" in args[0] for kind, args, _ in reporter.events)
+
+
+def test_youtube_download_rejects_all_oversize_formats_before_transfer(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "JOB_REPORTER", _Reporter())
+    monkeypatch.setenv("OPENSHORTS_MAX_DOWNLOAD_GB", "0.5")
+    monkeypatch.setattr(main, "youtube_auth_attempts", lambda: [("anonymous-fallback", {})])
+
+    class FakeYDL(_DownloadYDL):
+        def extract_info(self, url, download):
+            return {"title": "test_video", "formats": [
+                {"vcodec": "av1", "height": 720, "filesize": 1024 ** 3},
+                {"vcodec": "none", "acodec": "aac", "filesize": 100},
+            ]}
+
+        def download(self, urls):
+            pytest.fail("No video fits this limit")
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    with pytest.raises(main.YouTubeDownloadError, match=r"0\.5 GB download limit.*OPENSHORTS_MAX_DOWNLOAD_GB"):
+        main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path))
+
+
+def test_size_fallback_refreshes_public_formats_after_silent_skip(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "JOB_REPORTER", _Reporter())
+    monkeypatch.setattr(main, "youtube_auth_attempts", lambda: [
+        ("configured", {"cookiesfrombrowser": ("test",)}), ("anonymous-fallback", {}),
+    ])
+    attempts = []
+
+    class FakeYDL(_DownloadYDL):
+        def extract_info(self, url, download):
+            height = 1080 if self.opts.get("cookiesfrombrowser") else 360
+            return {"title": "sample", "formats": [
+                {"vcodec": "avc1", "acodec": "aac", "height": height, "format_id": "22"},
+            ]}
+
+        def download(self, urls):
+            attempts.append(self.opts["format"])
+            if not self.opts.get("cookiesfrombrowser"):
+                (tmp_path / "sample.mp4").write_bytes(b"complete")
+            return 0
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    path, _ = main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path))
+    assert Path(path).read_bytes() == b"complete"
+    assert len(attempts) == 2 and "[height=360]" in attempts[1]
+
+
+def test_youtube_audio_progress_distinguishes_estimates_from_bytes_received(monkeypatch):
+    reporter = _Reporter()
+    monkeypatch.setattr(main, "JOB_REPORTER", reporter)
+    hook, _ = main._make_ytdlp_progress_hooks()
+    transfer = main.YouTubeTransfer(".", max_bytes=100)
+    info = {"status": "downloading", "info_dict": {"vcodec": "none"}, "total_bytes_estimate": 200}
+    transfer.check_progress({**info, "downloaded_bytes": 100})
+    hook({**info, "downloaded_bytes": 100})
+    assert reporter.events[-1][2]["message"] == "Downloading audio... 50.0%"
+    with pytest.raises(main.YouTubeDownloadError, match="download limit"):
+        transfer.check_progress({**info, "downloaded_bytes": 101})
+
+
+@pytest.mark.parametrize("silent", [True, False])
+def test_youtube_oversize_audio_retries_audio_at_same_video_height(monkeypatch, tmp_path, silent):
+    monkeypatch.setattr(main, "JOB_REPORTER", _Reporter())
+    monkeypatch.setattr(main, "youtube_auth_attempts", lambda: [("anonymous-fallback", {})])
+    formats = [
+        {"format_id": "398", "vcodec": "av1", "acodec": "none", "height": 720},
+        {"format_id": "140", "vcodec": "none", "acodec": "aac"},
+        {"format_id": "139", "vcodec": "none", "acodec": "aac"},
+    ]
+    attempts = []
+
+    class FakeYDL(_DownloadYDL):
+        def extract_info(self, url, download):
+            return {"title": "test_video", "formats": formats}
+
+        def download(self, urls):
+            spec = self.opts["format"]
+            attempts.append(spec)
+            if len(attempts) == 1:
+                self.opts["match_filter"]({"requested_formats": formats[:2]}, incomplete=False)
+                for hook in self.opts["progress_hooks"]:
+                    hook({"status": "finished", "info_dict": formats[0]})
+                    if not silent:
+                        hook({"status": "downloading", "info_dict": formats[1],
+                              "total_bytes": self.opts["max_filesize"] + 1})
+                return 0
+            assert 'format_id!="140"' in spec and "height=720" in spec
+            (tmp_path / "test_video.mp4").write_bytes(b"merged")
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path))
+    assert len(attempts) == 2
 
 
 def test_youtube_bot_check_surfaces_recovery_instead_of_ip_ban(monkeypatch, tmp_path):

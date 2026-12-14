@@ -1558,8 +1558,8 @@ function App() {
               </h2>
             </div>
             <p className="text-sm text-zinc-400">
-              YouTube is only offering <span className="text-amber-400 font-semibold">{lowQualityPrompt.maxHeight}p</span> for
-              this video right now — your clips would look soft. Processing has <span className="font-semibold text-white">not</span> started yet.
+              With your current download settings, the highest available resolution is <span className="text-amber-400 font-semibold">{lowQualityPrompt.maxHeight}p</span>.
+              Your clips may look soft. Processing has <span className="font-semibold text-white">not</span> started yet.
             </p>
             {lowQualityPrompt.cookiesInvalid && (
               <div className="bg-amber-500/10 border border-amber-500/20 rounded-lg p-3 text-xs text-amber-300 space-y-1">
@@ -1573,15 +1573,14 @@ function App() {
               </div>
             )}
             <p className="text-xs text-zinc-500">
-              Also worth trying: update yt-dlp
-              (<code className="text-zinc-400">venv\Scripts\pip install -U yt-dlp</code>), then retry.
+              For long videos, check the per-file size limit in <code className="text-zinc-400">OPENSHORTS_MAX_DOWNLOAD_GB</code>.
             </p>
             <div className="flex gap-3 pt-1">
               <button
                 onClick={() => setLowQualityPrompt(null)}
                 className="flex-1 py-2.5 rounded-xl bg-white/5 border border-white/10 text-sm text-zinc-200 hover:bg-white/10 transition-colors font-medium"
               >
-                Cancel & fix cookies
+                Cancel
               </button>
               <button
                 onClick={() => { const p = lowQualityPrompt; setLowQualityPrompt(null); handleProcess(p.data, true); }}
