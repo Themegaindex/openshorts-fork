@@ -7,11 +7,11 @@ from dataclasses import dataclass
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import stat
 
-from security import validate_id
+from security import MEDIA_EXTENSIONS, validate_id
 
 
 DAY = 86400
@@ -36,6 +36,32 @@ def job_directory(root, job_id):
     if job_id in SHARED or job_id.startswith("saas_") or not ordinary(path, folder=True):
         raise ValueError("Invalid project folder")
     return path
+
+
+def owned_upload(directory, job):
+    """Find only this job's copy, even if a different host wrote its path."""
+    recorded = job.get("input_path")
+    if not isinstance(recorded, str) or not recorded:
+        return None
+    name = PureWindowsPath(recorded).name
+    if not name.startswith(job["job_id"] + "_") or Path(name).suffix.lower() not in MEDIA_EXTENSIONS:
+        return None
+    path = Path(directory).resolve() / name
+    return path if ordinary(path) else None
+
+
+def batch_parent(folder):
+    """Fallback for a Shorts folder whose job state was lost during restart."""
+    request = Path(folder) / "shorts_request.json"
+    if not ordinary(request):
+        return None
+    try:
+        data = json.loads(request.read_text(encoding="utf-8"))
+        metadata = PureWindowsPath(data["metadata"])
+        if metadata.name.endswith("_metadata.json"):
+            return validate_id(metadata.parent.name)
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
 
 
 def groups(jobs):

@@ -19,7 +19,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Optional, List, Literal
 from urllib.parse import urlsplit, quote
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -1065,13 +1065,22 @@ def _display_log_entry(entry: dict) -> dict:
     return normalized
 
 
+def _restore_job_paths(job, job_id, output_dir):
+    # Host and container mounts can point at the same files via different paths.
+    job["job_id"] = job_id
+    job["output_dir"] = output_dir
+    if not job.get("parent_job_id"):
+        upload = library.owned_upload(UPLOAD_DIR, job)
+        if upload:
+            job["input_path"] = str(upload)
+
+
 def _hydrate_job_from_disk(job_id: str) -> Optional[dict]:
     path = _job_state_path(job_id)
     payload = _read_json(path)
-    if not payload:
+    if not isinstance(payload, dict) or not payload or payload.get("job_id", job_id) != job_id:
         return None
-    payload.setdefault("job_id", job_id)
-    payload.setdefault("output_dir", os.path.join(OUTPUT_DIR, job_id))
+    _restore_job_paths(payload, job_id, os.path.join(OUTPUT_DIR, job_id))
     payload.setdefault("raw_logs", [])
     payload.setdefault("important_logs", [])
     payload["logs"] = [entry.get("message", "") for entry in payload.get("raw_logs", [])]
@@ -1124,8 +1133,7 @@ def _recover_jobs_from_disk() -> None:
         state = _read_json(_job_state_path(entry, output_dir))
         if not isinstance(state, dict) or not state or state.get("job_id", entry) != entry:
             continue
-        state.setdefault("job_id", entry)
-        state.setdefault("output_dir", output_dir)
+        _restore_job_paths(state, entry, output_dir)
         state.setdefault("raw_logs", [])
         state.setdefault("important_logs", [])
         state["logs"] = [log_entry.get("message", "") for log_entry in state.get("raw_logs", [])]
@@ -1504,6 +1512,7 @@ async def cleanup_jobs():
             now = time.time()
 
             protected_uploads = set()
+            expired_uploads = set()
             missing_project_states = set()
             retained_projects = _retained_short_projects(now)
             managed = {key for root, ids in library.groups(jobs).items() if root in jobs for key in ids}
@@ -1530,9 +1539,14 @@ async def cleanup_jobs():
                 if not library.ordinary(job_path, folder=True):
                     continue
 
-                if job_id not in managed and os.path.lexists(os.path.join(job_path, library.POLICY_FILE)):
-                    missing_project_states.add(job_id + "_")
-                    continue
+                if job_id not in managed:
+                    if os.path.lexists(os.path.join(job_path, library.POLICY_FILE)):
+                        missing_project_states.add(job_id + "_")
+                        continue
+                    parent = library.batch_parent(job_path)
+                    if parent and (parent in retained_projects or (
+                            parent not in managed and os.path.lexists(os.path.join(OUTPUT_DIR, parent, library.POLICY_FILE)))):
+                        continue
                 job = _get_job(job_id)
                 if job_id in retained_projects or (job and job.get("status") in ACTIVE_JOB_STATUSES):
                     continue
@@ -1540,6 +1554,8 @@ async def cleanup_jobs():
                 state_path = _job_state_path(job_id, job_path)
                 if os.path.exists(state_path):
                     state = _read_json(state_path) or {}
+                    if not isinstance(state, dict):
+                        continue
                     status = state.get("status")
                     if status in ACTIVE_JOB_STATUSES:
                         continue
@@ -1560,6 +1576,10 @@ async def cleanup_jobs():
                     print(f"⚠️ Failed to write tombstone for {job_id}: {e}")
                 shutil.rmtree(job_path, ignore_errors=True)
                 if not os.path.exists(job_path):
+                    if job and job_id in managed and not job.get("parent_job_id"):
+                        upload = library.owned_upload(UPLOAD_DIR, job)
+                        if upload:
+                            expired_uploads.add(str(upload))
                     _forget_job(job_id)
 
             # Cleanup thumbnail sessions (TTL-based; created_at added at creation).
@@ -1599,7 +1619,8 @@ async def cleanup_jobs():
                     if (os.path.abspath(file_path) in protected_uploads
                             or filename.startswith(tuple(missing_project_states))):
                         continue
-                    if now - os.path.getmtime(file_path) > JOB_RETENTION_SECONDS:
+                    if (os.path.abspath(file_path) in expired_uploads
+                            or now - os.path.getmtime(file_path) > JOB_RETENTION_SECONDS):
                         if os.path.isdir(file_path):
                             shutil.rmtree(file_path, ignore_errors=True)
                         else:
@@ -3565,13 +3586,14 @@ def _inherited_style(folder, entry):
 def _short_source(job, folder):
     """Use only the server's own upload or the retained download for this job."""
     upload = job.get("input_path")
-    recorded = upload or (job.get("artifacts") or {}).get("source_video")
+    if upload:
+        path = library.owned_upload(UPLOAD_DIR, job)
+        return str(path) if path else None
+    recorded = (job.get("artifacts") or {}).get("source_video")
     if not recorded:
         return None
     name = os.path.basename(recorded)
-    if upload and not name.startswith(job["job_id"] + "_"):
-        return None
-    target = _storage_path(UPLOAD_DIR if upload else folder, name)
+    target = _storage_path(folder, name)
     if os.path.isfile(target) and os.path.normcase(os.path.abspath(recorded)) == os.path.normcase(target):
         return target
     return None
@@ -3609,10 +3631,10 @@ def _project_original(job, folder, *, check_manifest=False):
     if not source or not library.ordinary(source):
         return None
     path = Path(source)
-    if path.suffix.lower() not in {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}:
-        return None
     if job.get("input_path"):
         return path
+    if path.suffix.lower() not in {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}:
+        return None
     names = set()
     for clip in (job.get("result") or {}).get("clips", []):
         if not isinstance(clip, dict):
@@ -3745,12 +3767,13 @@ async def remove_project(job_id: str, req: ProjectRemoval):
             raise HTTPException(409, "Projekt konnte nicht sicher zugeordnet werden.")
         targets.append((key, path))
     try:
+        # A Windows file lock must leave the project available for retry.
+        if original and job.get("input_path"):
+            original.unlink(missing_ok=True)
         for key, path in sorted(targets, key=lambda pair: pair[0] == job_id):
             _write_tombstone(key, jobs[key])
             shutil.rmtree(path)
             _forget_job(key)
-        if original and job.get("input_path"):
-            original.unlink(missing_ok=True)
     except OSError as exc:
         raise HTTPException(409, "Nicht alle Dateien konnten gelöscht werden. Bitte aktualisieren.") from exc
     return {"success": True}
@@ -3758,7 +3781,9 @@ async def remove_project(job_id: str, req: ProjectRemoval):
 
 def _short_parent(job_id, clip_index):
     job = _get_job(_safe_id(job_id))
-    if not job or job.get("status") != "completed":
+    if not job:
+        raise HTTPException(404, "Project not found.")
+    if job.get("status") != "completed":
         raise HTTPException(409, "A completed long video is required.")
     clips = (job.get("result") or {}).get("clips", [])
     if not 0 <= clip_index < len(clips) or clips[clip_index].get("video_type") != "long":
@@ -3985,6 +4010,21 @@ async def _remove_clip_layer_locked(req: RemoveLayerRequest):
 async def download_all_clips(job_id: str):
     """Bundle the current version of every clip of a job into one ZIP."""
     output_dir = _storage_path(OUTPUT_DIR, _safe_id(job_id))
+    if not os.path.isdir(output_dir):
+        raise HTTPException(status_code=404, detail="Job not found")
+    # Keep version commits from pruning a file between selection and copy.
+    # Take the parent first, then its finished children in stable order.
+    with _read_project(job_id):
+        async with AsyncExitStack() as locks:
+            await locks.enter_async_context(_get_job_state_lock(job_id))
+            batches = [(i, batch) for i, batch in enumerate(reversed(_short_batches(job_id)), start=1)
+                       if batch.get("status") in TERMINAL_JOB_STATUSES]
+            for _, batch in batches:
+                await locks.enter_async_context(_get_job_state_lock(batch["job_id"]))
+            return await _bundle_project_clips(job_id, output_dir, batches)
+
+
+async def _bundle_project_clips(job_id, output_dir, batches):
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
     if not json_files:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -4009,9 +4049,7 @@ async def download_all_clips(job_id: str):
 
     # A parent download includes the current versions of its derived
     # Shorts. Each batch also retains its own independent download.
-    for batch_index, batch in enumerate(reversed(_short_batches(job_id)), start=1):
-        if batch.get("status") not in TERMINAL_JOB_STATUSES:
-            continue
+    for batch_index, batch in batches:
         folder = _storage_path(OUTPUT_DIR, _safe_id(batch["job_id"]))
         for index, clip in enumerate((batch.get("result") or {}).get("clips", []), start=1):
             name = _filename_from_clip(clip)
@@ -4032,9 +4070,17 @@ async def download_all_clips(job_id: str):
             for arcname, path in files:
                 zf.write(path, arcname=arcname)
 
-    loop = asyncio.get_event_loop()
-    with _read_project(job_id):
-        await loop.run_in_executor(None, build_zip)
+    worker = asyncio.get_running_loop().run_in_executor(None, build_zip)
+    try:
+        await asyncio.shield(worker)
+    except BaseException:
+        # A cancelled request does not stop the thread. Keep the locks until
+        # it closes the ZIP, otherwise Windows cannot remove the partial file.
+        try:
+            await worker
+        finally:
+            Path(zip_path).unlink(missing_ok=True)
+        raise
 
     return ProjectDownload(
         job_id,

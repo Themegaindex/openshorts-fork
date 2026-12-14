@@ -364,7 +364,30 @@ function App() {
   // any state the card set locally is thrown away. Layer state therefore has
   // to travel up with the new URL, otherwise the remove buttons only appear
   // (or disappear) after the next full server refresh.
-  const handleClipVersionChange = (clipIndex, newVideoUrl, layers) => {
+  const liveProject = useRef(null);
+  React.useLayoutEffect(() => {
+    liveProject.current = { jobId, results };
+  }, [jobId, results]);
+
+  const handleClipVersionChange = async (clipIndex, newVideoUrl, layers) => {
+    const liveClip = () => liveProject.current.results?.clips?.[clipIndex];
+    if (liveProject.current.jobId !== jobId || !liveClip()) return;
+    const previousUrl = liveClip().video_url;
+    if (previousUrl !== results?.clips?.[clipIndex]?.video_url) {
+      // Another edit finished on this clip. The server serializes commits,
+      // but the two responses may arrive in either order.
+      try {
+        const latest = (await pollJob(jobId)).result?.clips?.[clipIndex];
+        if (liveProject.current.jobId !== jobId || liveClip()?.video_url !== previousUrl) return;
+        if (latest?.video_url) {
+          newVideoUrl = latest.video_url;
+          layers = latest.layers;
+        }
+      } catch {
+        // If offline, keep the successful edit response until the next refresh.
+      }
+    }
+    if (liveProject.current.jobId !== jobId) return;
     setResults((current) => {
       if (!current?.clips?.[clipIndex]) return current;
       const clips = current.clips.map((clip, index) => (
@@ -753,6 +776,10 @@ function App() {
       if (shortBatches.error) shortBatches.refresh();
       return;
     }
+    resetCurrentSession();
+  };
+
+  const resetCurrentSession = () => {
     // Don't leave an orphaned job burning CPU on the server.
     if (jobId && ['queued', 'processing', 'stalled'].includes(status)) {
       cancelJobOnServer(jobId);
@@ -793,6 +820,7 @@ function App() {
 
   const handleBulkSubtitles = async (options) => {
     if (!jobId || !bulkTargets.length) return;
+    const generation = processRequestRef.current.generation;
     const total = bulkTargets.length;
     const failed = [];
     bulkCancelRef.current = false;
@@ -803,7 +831,7 @@ function App() {
     // would hammer the box without finishing sooner.
     let processed = 0;
     for (let position = 0; position < total; position++) {
-      if (bulkCancelRef.current) break;
+      if (bulkCancelRef.current || processRequestRef.current.generation !== generation) break;
       const { index: i, jobId: targetId } = bulkTargets[position];
       setBulkSubProgress({ running: true, current: position + 1, total, errors: failed.length });
       try {
@@ -833,6 +861,7 @@ function App() {
     // (replaces the old permanent 2s poll loop in 'complete').
     try {
       const data = await pollJob(jobId);
+      if (processRequestRef.current.generation !== generation) return;
       setJobMeta(data);
       if (data.result) setResults(data.result);
     } catch {
@@ -855,6 +884,7 @@ function App() {
 
   const handleResumeJob = async () => {
     if (!jobId || !apiKey) return;
+    const generation = processRequestRef.current.generation;
     try {
       const res = await fetch(getApiUrl(`/api/jobs/${jobId}/resume`), {
         method: 'POST',
@@ -863,10 +893,12 @@ function App() {
         },
       });
       if (!res.ok) throw new Error(await readApiError(res));
+      if (processRequestRef.current.generation !== generation) return;
       setStatus('queued');
       setConnectionIssue(null);
       setLogs((prev) => [...prev, 'Job resumed.']);
     } catch (e) {
+      if (processRequestRef.current.generation !== generation) return;
       console.error('Resume failed', e);
       setLogs((prev) => [...prev, `Resume error: ${e.message}`]);
     }
@@ -1237,8 +1269,8 @@ function App() {
               onOpen={openSavedProject}
               onNew={() => { handleReset(); setActiveTab('dashboard'); }}
               onRemoved={(id, target) => {
-                if (id !== jobId) return;
-                if (target === 'project') handleReset();
+                if (id !== jobId || id !== liveProject.current.jobId) return;
+                if (target === 'project') resetCurrentSession();
                 else shortBatches.refresh();
               }} />
           )}

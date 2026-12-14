@@ -79,13 +79,18 @@ export default function ProjectLibrary({ library, onOpen, onRemoved, onNew, swit
     const [confirm, setConfirm] = useState(null);
     const [message, setMessage] = useState('');
     const [error, setError] = useState('');
+    const mounted = useRef(false);
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
 
     async function perform(row, action, options) {
         setError('');
         setMessage('');
         try {
             const data = await change(row.id, action, options);
-            if (action === 'open') onOpen(data);
+            if (action === 'open' && mounted.current) onOpen(data);
             if (action === 'remove') {
                 onRemoved(row.id, options.target);
                 setMessage(options.target === 'project' ? 'Projekt gelöscht.' : 'Lokales Original entfernt. Deine fertigen Videos sind weiterhin verfügbar.');

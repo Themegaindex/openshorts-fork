@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import threading
 import time
 
 import pytest
@@ -233,3 +234,129 @@ def test_empty_long_render_does_not_permit_removing_last_original(project):
     with pytest.raises(app.HTTPException):
         remove("original", row()["activity"])
     assert Path(app.jobs["parent"]["input_path"]).exists()
+
+
+@pytest.mark.parametrize("broken", [None, "{", "[1]"])
+def test_pin_protects_shorts_without_readable_state(project, monkeypatch, broken):
+    save(pinned=True)
+    batch = project.parent / "batch"
+    state = batch / "job_state.json"
+    if broken is None:
+        state.unlink()
+    else:
+        state.write_text(broken, encoding="utf-8")
+    app._safe_write_json(str(batch / "shorts_request.json"), {"metadata": "/app/output/parent/movie_metadata.json"})
+    app.jobs.clear()
+    app._recover_jobs_from_disk()
+    sweep(monkeypatch, time.time() + 40 * library.DAY)
+    assert (batch / "result.mp4").is_file()
+    assert project.exists()
+
+
+def test_pinned_upload_across_windows_and_docker_paths(project, monkeypatch):
+    save(pinned=True)
+    upload = Path(app.jobs["parent"]["input_path"])
+    app.jobs["parent"].update(input_path=r"C:\old\uploads\parent_input.mp4", output_dir="/app/output/parent")
+    app._safe_write_json(str(project / "job_state.json"), app._serialize_job(app.jobs["parent"]))
+    app.jobs["batch"]["input_path"] = app.jobs["parent"]["input_path"]
+    app._persist_job_state("batch")
+    app.jobs.clear()
+    app._recover_jobs_from_disk()
+    sweep(monkeypatch, time.time() + 40 * library.DAY)
+    assert upload.is_file() and row()["original_bytes"] == 5
+    assert Path(app.jobs["parent"]["output_dir"]).resolve() == project.resolve()
+    assert asyncio.run(app.list_short_batches("parent", 0))["original"]
+    save(pinned=False)
+    remove("project", row()["activity"])
+    assert not upload.exists()
+
+
+def test_shorter_project_expiry_removes_owned_upload_with_project(project, monkeypatch):
+    monkeypatch.setattr(app, "JOB_RETENTION_SECONDS", 7 * library.DAY)
+    save(days=1)
+    upload = Path(app.jobs["parent"]["input_path"])
+    other = upload.with_name("unrelated.mp4")
+    other.write_bytes(b"other")
+    sweep(monkeypatch, time.time() + 2 * library.DAY)
+    assert not upload.exists() and not project.exists()
+    assert other.exists()
+
+
+def test_locked_upload_keeps_entire_project_available_for_retry(project, monkeypatch):
+    upload = Path(app.jobs["parent"]["input_path"])
+    real_unlink = Path.unlink
+
+    def locked(path, *args, **kwargs):
+        if path == upload:
+            raise PermissionError("in use")
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", locked)
+        with pytest.raises(app.HTTPException) as error:
+            remove("project", row()["activity"])
+        assert error.value.status_code == 409
+    assert upload.is_file() and project.is_dir() and (project.parent / "batch").is_dir()
+    remove("project", row()["activity"])
+    assert not upload.exists() and not app.jobs
+
+
+def test_failed_media_upload_is_counted_and_removed(project):
+    job = app.jobs["parent"]
+    upload = Path(job["input_path"]).rename(Path(app.UPLOAD_DIR) / "parent_input.mp3")
+    job.update(input_path=str(upload), status="failed", result=None)
+    app._persist_job_state("parent")
+    assert row()["bytes"] == sum(f.stat().st_size for f in project.parent.parent.rglob("*") if f.is_file())
+    remove("project", row()["activity"])
+    assert not upload.exists()
+
+
+def test_missing_parent_ends_batch_polling(project):
+    remove("project", row()["activity"])
+    with pytest.raises(app.HTTPException) as error:
+        asyncio.run(app.list_short_batches("parent", 0))
+    assert error.value.status_code in {404, 410}
+
+
+def test_aborted_archive_does_not_leave_partial_zip(project, monkeypatch):
+    app._safe_write_json(str(project / "test_metadata.json"), {"long_videos": app.jobs["parent"]["result"]["clips"]})
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app.zipfile.ZipFile, "write", fail)
+    with pytest.raises(OSError):
+        asyncio.run(app.download_all_clips("parent"))
+    assert not list(project.glob("*.zip"))
+    assert not app._project_busy(["parent", "batch"])
+
+
+def test_archive_keeps_child_version_until_copied(project, monkeypatch):
+    app._safe_write_json(str(project / "test_metadata.json"), {"long_videos": app.jobs["parent"]["result"]["clips"]})
+    copying, finish = threading.Event(), threading.Event()
+    write = app.zipfile.ZipFile.write
+
+    def pause(archive, file, *args, **kwargs):
+        copying.set()
+        assert finish.wait(5)
+        write(archive, file, *args, **kwargs)
+
+    async def replace():
+        # A concurrent layer commit prunes the previous version under this lock.
+        async with app._get_job_state_lock("batch"):
+            (project.parent / "batch" / "result.mp4").unlink()
+
+    async def run():
+        download = asyncio.create_task(app.download_all_clips("parent"))
+        assert await asyncio.to_thread(copying.wait, 5)
+        edit = asyncio.create_task(replace())
+        await asyncio.sleep(0)
+        finish.set()
+        archive, _ = await asyncio.gather(download, edit)
+        with app.zipfile.ZipFile(archive.path) as files:
+            assert len(files.namelist()) == 2
+        await archive.background()
+        assert not app._project_busy(["parent", "batch"])
+
+    monkeypatch.setattr(app.zipfile.ZipFile, "write", pause)
+    asyncio.run(run())
