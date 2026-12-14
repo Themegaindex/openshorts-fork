@@ -41,7 +41,7 @@ _BIND_RIGHT = OBVIOUS_TRAILING_CONNECTORS | set("""
 """.split())
 _WEAK = _BIND_RIGHT | set("""
     ich du er sie es wir ihr mich mir dir dich uns euch sich ihnen man ist bin sind seid war
-    waren bist habe hat haben hatte hatten werden wird wurde wurden worden wäre kann könnte
+    waren bist habe hast hat haben hatte hatten werden wird wurde wurden worden wäre kann könnte
     muss soll darf hätte ja mal halt nur auch dann noch jetzt hier da doch sehr schon also was wo
     wer welche dieser diese sozusagen ganz nicht
     i you he she it we they his her me us them is are was were be been being have has had
@@ -80,6 +80,27 @@ def _line_break(words, keyword):
                 + (2 if 0 <= keyword < i else 0))
 
     return min(range(1, len(words)), default=0, key=cost)
+
+
+def _display_lines(words, calm):
+    """Keep the heading neutral and the accent in the larger display line."""
+    keyword = _keyword(words)
+    split = _line_break(words, keyword)
+    if 0 <= keyword < split:
+        # Move the break, never the word. Keep the original grouping and
+        # timings, and avoid shrinking a long phrase to fit the second line.
+        limit = 17 if calm else 13
+        if keyword > 0 and len(" ".join(words[keyword:])) <= limit + 1:
+            return keyword, keyword
+        lower = _keyword(words[split:])
+        if lower >= 0:
+            return split, split + lower
+        if len(" ".join(words)) <= limit:
+            return 0, keyword
+        # No meaningful word below the break. Use the line's native styling
+        # instead of singling out a filler like "wenn".
+        keyword = -1
+    return split, keyword
 
 
 def _phrase_groups(words, calm):
@@ -172,8 +193,7 @@ def write_plan(words, output_path, *, duration, preset, placement=None, alignmen
         # Keep every displayed word and give it the token's timestamp.
         timed_words = [(text, w["start"]) for w in block for text in w["word"].split()]
         tokens = [text for text, _ in timed_words]
-        keyword = _keyword(tokens)
-        split = _line_break(tokens, keyword)
+        split, keyword = _display_lines(tokens, longform_mode)
         cues.append({
             "start": start, "end": end, "slot": slot,
             "lines": [" ".join(tokens[:split]), " ".join(tokens[split:])],

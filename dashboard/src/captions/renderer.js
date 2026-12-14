@@ -462,12 +462,13 @@ window.OpenShortsCaptions = (() => {
     // the next phrase. Longform makes the whole phrase readable at onset.
     const n=calm || end-time<=.18 ? starts.length : starts.filter(s=>s<=time).length;
     const index=block.highlight;
-    const spoken=index>=0 && index<n && (time>=starts[index] || end-time<=.18);
+    // The top line is always neutral. Saved plans may still point there,
+    // or have no keyword. In those cases use the lower line's own finish.
+    const lineAccent=index===undefined || index<split;
+    const spoken=index>=split && index<n && (time>=starts[index] || end-time<=.18);
     visible=[
-      {count: Math.min(split,n),focus: spoken && index<split ? index : -1},
-      // Older saved plans used a single accent across the entire second line.
-      {count: Math.max(0,n-split),focus: index===undefined ? 'line' :
-        spoken && index>=split ? index-split : -1},
+      {count: Math.min(split,n),focus: -1},
+      {count: Math.max(0,n-split),focus: lineAccent ? 'line' : spoken ? index-split : -1},
     ];
     const cue=starts[split];
     const elapsed=time-start;

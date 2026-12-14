@@ -73,6 +73,31 @@ def test_studio_groups_the_sentence_tail_and_accents_content(tmp_path):
     assert blocks[-1]["end"] == pytest.approx(4.85)  # .85s minimum, no extra hold to clip end
 
 
+@pytest.mark.parametrize("preset", studio.PRESETS)
+@pytest.mark.parametrize("calm", [False, True])
+def test_studio_keeps_the_accent_on_the_display_line(tmp_path, preset, calm):
+    phrases = ["du kommst zu mir.", "Weltmeister wird Tim.", "Kommst du?", "Gewonnen!"]
+    words = [{"word": word, "start": i * 2 + j * .23, "end": i * 2 + (j + 1) * .23}
+             for i, phrase in enumerate(phrases) for j, word in enumerate(phrase.split())]
+    path = tmp_path / "test.captions"
+    assert studio.write_plan(words, path, duration=8, preset=preset, longform_mode=calm, alignment="top")
+    blocks = json.loads(path.read_text(encoding="utf-8"))["blocks"]
+    assert [w for block in blocks for line in block["lines"] for w in line.split()] == [w["word"] for w in words]
+    assert [t for block in blocks for t in block["starts"]] == [w["start"] for w in words]
+    assert all(block["slot"] == "top" for block in blocks)
+    assert all(b["split"] <= b["highlight"] < len(b["starts"]) for b in blocks)
+    assert blocks[0]["lines"] == ["du", "kommst zu mir."]
+    assert blocks[0]["highlight"] == 1
+    assert blocks[-1]["lines"] == ["", "Gewonnen!"]
+
+
+def test_accent_does_not_force_an_unreadable_line_or_a_filler(tmp_path):
+    words = "Weltmeister und der Pokal.".split()
+    cue, = _plan(tmp_path, [(w, i*.25, (i+1)*.25) for i, w in enumerate(words)], duration=2)
+    assert cue["highlight"] == 3
+    assert cue["lines"] == ["Weltmeister", "und der Pokal."]
+
+
 def test_studio_calm_uses_gaps_but_never_delays_the_next_phrase(tmp_path):
     words = [("Los!", .1, .14), ("Ein", 1.2, 1.4), ("Satz", 1.4, 1.7),
              ("Neue", 1.7, 1.8), ("Szene.", 1.8, 2.0)]
@@ -187,19 +212,29 @@ async def _measure(page, preset):
         function frame(time, opts={}, cue=sample) {
             draw(canvas, cue, time, {preset, ...opts});
             const data = ctx.getImageData(0,0,360,640).data;
-            let ink = 0, green = 0, outside = 0, right = 0;
+            let ink = 0, green = 0, upperGreen = 0, outside = 0, right = 0;
             for (let i=0; i<data.length; i+=4) {
                 if(data[i+3]<100) continue;
                 ink++;
                 const x = (i / 4) % 360, y = Math.floor(i / 1440);
                 right = Math.max(x, right);
                 if (x<50 || x>=310 || y>=480 || y<64) outside++;
-                if (data[i+1]>data[i]+20 && data[i+1]>data[i+2]+20) green++;
+                if (data[i+1]>data[i]+20 && data[i+1]>data[i+2]+20) {
+                    green++;
+                    if (y<396) upperGreen++;
+                }
             }
-            return {ink, green, outside, right};
+            return {ink, green, upperGreen, outside, right};
         }
         const partial = {...sample, lines:['Ich eine', 'Bedrohung'], starts:[0,1.08,1.22]};
+        // Old stored plans could point to a word in the white heading.
+        // Compare accent coverage, ignoring paper grain and antialiasing.
+        const tint = {color:'#00ff00', showOrbit:false, showHeart:false, showStreaks:false};
+        const old = {...sample, highlight:1};
+        const line = {...sample, highlight:undefined};
         return {
+            old:frame(1.48,tint,old), line:frame(1.48,tint,line),
+            heading:frame(.38,tint,old), neutral:frame(.38,tint,line),
             prefix:frame(.9,{},partial), prefixOff:frame(.9,{showStreaks:false},partial),
             early:frame(.1), full:frame(1.48), after:frame(2.5),
             green:frame(1.48,{color:'#00ff00'}),
@@ -224,6 +259,16 @@ def test_canvas_ink_colour_and_decoration(samples, preset):
     assert (result["heartOff"]["ink"] < result["full"]["ink"]) == (preset == "candy_pop")
     assert (result["linesOff"]["ink"] < result["full"]["ink"]) == (preset == "redline")
     assert result["calm"]["ink"] > result["early"]["ink"]
+
+
+@pytest.mark.parametrize("preset", studio.PRESETS)
+def test_saved_upper_highlight_renders_like_a_lower_line_accent(samples, preset):
+    result = samples[preset]
+    assert result["heading"]["green"] == pytest.approx(result["neutral"]["green"], abs=5)
+    assert result["old"]["upperGreen"] == pytest.approx(result["line"]["upperGreen"], abs=10)
+    lower = lambda frame: frame["green"] - frame["upperGreen"]
+    assert lower(result["line"]) > 50
+    assert lower(result["old"]) == pytest.approx(lower(result["line"]), rel=.05)
 
 
 def test_redline_streaks_follow_the_visible_prefix(samples):
