@@ -506,6 +506,36 @@ def test_size_fallback_refreshes_public_formats_after_silent_skip(monkeypatch, t
     assert len(attempts) == 2 and "[height=360]" in attempts[1]
 
 
+def test_youtube_size_retry_uses_the_current_public_format_list(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "JOB_REPORTER", _Reporter())
+    monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    monkeypatch.setattr(main, "youtube_auth_attempts", lambda: [
+        ("configured", {"cookiesfrombrowser": ("test",)}), ("anonymous-fallback", {}),
+    ])
+    attempts = []
+
+    class FakeYDL(_DownloadYDL):
+        def extract_info(self, url, download):
+            heights = [1080] if self.opts.get("cookiesfrombrowser") else [720, 360]
+            return {"title": "sample", "formats": [
+                {"vcodec": "h264", "acodec": "aac", "height": h, "format_id": str(h)} for h in heights
+            ]}
+
+        def download(self, urls):
+            attempts.append(self.opts["format"])
+            if self.opts.get("cookiesfrombrowser"):
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            if '[format_id!="720"]' not in self.opts["format"]:
+                self.opts["progress_hooks"][0]({"status": "downloading", "info_dict": {"format_id": "720"},
+                                                "total_bytes": self.opts["max_filesize"] + 1})
+            (tmp_path / "sample.mp4").write_bytes(b"complete")
+
+    monkeypatch.setattr(main.yt_dlp, "YoutubeDL", FakeYDL)
+    path, _ = main.download_youtube_video("https://www.youtube.com/watch?v=test", str(tmp_path))
+    assert Path(path).read_bytes() == b"complete"
+    assert len(attempts) == 3 and "[height=360]" in attempts[-1]
+
+
 def test_youtube_audio_progress_distinguishes_estimates_from_bytes_received(monkeypatch):
     reporter = _Reporter()
     monkeypatch.setattr(main, "JOB_REPORTER", reporter)

@@ -2139,6 +2139,17 @@ def download_youtube_video(url, output_dir=".", resume=False):
 
     height = best_height
     excluded = set()
+    refresh_formats = False
+
+    def public_formats(options):
+        with JOB_REPORTER.operation("YouTube public format check",
+                                    timeout_seconds=YTDLP_PROBE_STALL_SECONDS,
+                                    message="Checking smaller public formats.", category="download"):
+            with open_youtube_dl(options, yt_dlp.YoutubeDL) as ydl:
+                public = ydl.extract_info(url, download=False)
+        _, eligible = youtube_video_formats(public.get("formats") or [], max_bytes, excluded)
+        return public, {f.get("height") or 0 for f in eligible}
+
     attempt_label = f"best available ({best_height}p)"
     while True:
         transfer = YouTubeTransfer(output_dir, max_bytes)
@@ -2181,6 +2192,7 @@ def download_youtube_video(url, output_dir=".", resume=False):
                 next_label = "1080p"
             else:
                 attempt_opts = {**attempt_opts, 'cookiefile': None, 'cookiesfrombrowser': None}
+                refresh_formats = True
                 next_label = f"{height}p without cookies"
             JOB_REPORTER.warning(
                 f"YouTube refused the download ({attempt_label}): {e}. "
@@ -2199,12 +2211,17 @@ def download_youtube_video(url, output_dir=".", resume=False):
             # hook, especially on resume. Audio and .part files never count.
             reason = f"No complete video file was produced (per-file download limit: {limit_gb:g} GB)."
 
+        # A successful public transfer needs no extra probe. On a size
+        # failure its track IDs and heights may differ from the first probe.
+        if refresh_formats:
+            info, heights = public_formats(attempt_opts)
+            refresh_formats = False
         # A failed audio track needs a different audio format, not a smaller
         # picture. Exclude the missing track and keep the best remaining height.
         # Without a unique failed track, strictly lower the resolution instead.
         failed = next(iter(transfer.pending)) if len(transfer.pending) == 1 else None
         if (failed and failed not in excluded and re.fullmatch(r'[\w.-]+', failed)
-                and any(f.get('format_id') == failed for f in info['formats'])):
+                and any(f.get('format_id') == failed for f in info.get('formats') or [])):
             excluded.add(failed)
             _, eligible = youtube_video_formats(info['formats'], max_bytes, excluded)
             heights = {f.get('height') or 0 for f in eligible}
@@ -2216,13 +2233,7 @@ def download_youtube_video(url, output_dir=".", resume=False):
             # The first >=1080p probe stops early. A size skip can still
             # leave lower-resolution public formats that were never probed.
             attempt_opts = dict(_COMMON_YDL_OPTS, cookiefile=None, cookiesfrombrowser=None)
-            with JOB_REPORTER.operation("YouTube public format check",
-                                        timeout_seconds=YTDLP_PROBE_STALL_SECONDS,
-                                        message="Checking smaller public formats.", category="download"):
-                with open_youtube_dl(attempt_opts, yt_dlp.YoutubeDL) as ydl:
-                    info = ydl.extract_info(url, download=False)
-            _, eligible = youtube_video_formats(info.get("formats") or [], max_bytes, excluded)
-            heights = {f.get("height") or 0 for f in eligible}
+            info, heights = public_formats(attempt_opts)
             next_height = max((h for h in heights if h <= height), default=None)
         if next_height is None:
             raise YouTubeDownloadError(
