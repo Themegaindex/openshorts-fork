@@ -16,9 +16,10 @@ import hashlib
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from collections import OrderedDict
+from pathlib import Path
 from typing import Dict, Optional, List, Literal
 from urllib.parse import urlsplit, quote
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field
 from s3_uploader import upload_job_artifacts, upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
 from video_formats import CANONICAL_OUTPUT_FORMATS, normalize_output_format
 from short_selection import ShortSearch
+import project_library as library
 from security import confined_path, validate_id, upload_suffix, validate_youtube_url, download_public_media
 from security_http import MediaFiles, SecurityBoundaryMiddleware, configured_origins
 
@@ -93,6 +95,7 @@ job_resume_locks: Dict[str, asyncio.Lock] = {}
 # output name is unique as a second line of defense across restarts/workers.
 clip_operation_locks: Dict[tuple[str, int], asyncio.Lock] = {}
 job_state_locks: Dict[str, asyncio.Lock] = {}
+project_readers: Dict[str, int] = {}
 
 # TTLs for in-memory dicts that would otherwise grow unbounded.
 THUMBNAIL_SESSION_TTL_SECONDS = int(os.environ.get("THUMBNAIL_SESSION_TTL_SECONDS", str(2 * 3600)))
@@ -1116,10 +1119,10 @@ def _recover_jobs_from_disk() -> None:
         except ValueError:
             continue
         output_dir = os.path.join(OUTPUT_DIR, entry)
-        if not os.path.isdir(output_dir):
+        if not library.ordinary(output_dir, folder=True):
             continue
         state = _read_json(_job_state_path(entry, output_dir))
-        if not state:
+        if not isinstance(state, dict) or not state or state.get("job_id", entry) != entry:
             continue
         state.setdefault("job_id", entry)
         state.setdefault("output_dir", output_dir)
@@ -1428,25 +1431,68 @@ async def heartbeat_monitor():
             print(f"⚠️ Heartbeat monitor error: {e}")
 
 
+@contextmanager
+def _read_project(job_id):
+    project_readers[job_id] = project_readers.get(job_id, 0) + 1
+    try:
+        yield
+    finally:
+        project_readers[job_id] -= 1
+        if not project_readers[job_id]:
+            del project_readers[job_id]
+
+
+class ProjectDownload(FileResponse):
+    def __init__(self, job_id, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.job_id = job_id
+
+    async def __call__(self, scope, receive, send):
+        with _read_project(self.job_id):
+            await super().__call__(scope, receive, send)
+
+
+def _project_busy(ids):
+    if any(jobs[key].get("status") in ACTIVE_JOB_STATUSES
+           or jobs[key].get("auto_resume_pending") or jobs[key].get("stall_termination_requested")
+           or (jobs[key].get("artifact_upload") and not jobs[key]["artifact_upload"].done())
+           or key in job_processes or key in project_readers for key in ids):
+        return True
+    if any(lock.locked() for (key, _), lock in clip_operation_locks.items() if key in ids):
+        return True
+    return any(table.get(key) and table[key].locked()
+               for key in ids for table in (job_state_locks, job_resume_locks))
+
+
+def _project_state(job_id, ids):
+    folder = library.job_directory(OUTPUT_DIR, job_id)
+    members = [jobs[key] for key in ids]
+    return folder, library.policy(folder, members, JOB_RETENTION_SECONDS, _project_busy(ids))
+
+
 def _retained_short_projects(now):
-    """Keep edits, the source and their exclusion history on the same TTL."""
-    groups = {}
-    for job_id, job in jobs.items():
-        parent = job.get("parent_job_id")
-        if parent:
-            groups.setdefault(parent, {parent}).add(job_id)
+    """One clock for the original, every derived batch and their uploads."""
     retained = set()
-    for members in groups.values():
-        for job_id in members:
-            job = jobs.get(job_id, {})
-            try:
-                recent = now - os.path.getmtime(_storage_path(OUTPUT_DIR, job_id)) <= JOB_RETENTION_SECONDS
-            except (OSError, HTTPException):
-                recent = False
-            if recent or job.get("status") in ACTIVE_JOB_STATUSES or job.get("status") == "stalled":
-                retained.update(members)
-                break
+    for root, ids in library.groups(jobs).items():
+        try:
+            _, policy = _project_state(root, ids)
+            if policy.expires is None or policy.expires > now:
+                retained.update(ids)
+        except (ValueError, OSError, TypeError, OverflowError):
+            # Unclear retention must not delete an entire pinned family.
+            if root in ids or _project_busy(ids):
+                retained.update(ids)
     return retained
+
+
+def _forget_job(job_id):
+    jobs.pop(job_id, None)
+    if job_id.startswith("saas_"):
+        saas_jobs.pop(job_id[len("saas_"):], None)
+    for lock_key in [key for key in clip_operation_locks if key[0] == job_id]:
+        clip_operation_locks.pop(lock_key, None)
+    job_state_locks.pop(job_id, None)
+    job_resume_locks.pop(job_id, None)
 
 
 async def cleanup_jobs():
@@ -1458,11 +1504,14 @@ async def cleanup_jobs():
             now = time.time()
 
             protected_uploads = set()
+            missing_project_states = set()
             retained_projects = _retained_short_projects(now)
+            managed = {key for root, ids in library.groups(jobs).items() if root in jobs for key in ids}
             for job_id, job in list(jobs.items()):
                 status = job.get("status")
                 input_path = job.get("input_path")
-                if input_path and (job_id in retained_projects or status in ACTIVE_JOB_STATUSES or job.get("is_resumable")):
+                if input_path and (job_id in retained_projects or status in ACTIVE_JOB_STATUSES
+                                   or (job_id not in managed and job.get("is_resumable"))):
                     protected_uploads.add(os.path.abspath(input_path))
 
             for job_id in os.listdir(OUTPUT_DIR):
@@ -1478,9 +1527,12 @@ async def cleanup_jobs():
                     # the whole sweep, every 5 minutes, so nothing was purged.
                     continue
                 job_path = os.path.join(OUTPUT_DIR, job_id)
-                if not os.path.isdir(job_path):
+                if not library.ordinary(job_path, folder=True):
                     continue
 
+                if job_id not in managed and os.path.lexists(os.path.join(job_path, library.POLICY_FILE)):
+                    missing_project_states.add(job_id + "_")
+                    continue
                 job = _get_job(job_id)
                 if job_id in retained_projects or (job and job.get("status") in ACTIVE_JOB_STATUSES):
                     continue
@@ -1497,7 +1549,7 @@ async def cleanup_jobs():
                 except FileNotFoundError:
                     continue
 
-                if now - mtime <= JOB_RETENTION_SECONDS:
+                if job_id not in managed and now - mtime <= JOB_RETENTION_SECONDS:
                     continue
 
                 archived_job = job or _read_json(state_path) or {"job_id": job_id, "status": "archived"}
@@ -1507,16 +1559,8 @@ async def cleanup_jobs():
                 except Exception as e:
                     print(f"⚠️ Failed to write tombstone for {job_id}: {e}")
                 shutil.rmtree(job_path, ignore_errors=True)
-                jobs.pop(job_id, None)
-                # A SaaS job keeps its state file inside this folder. A separate
-                # memory sweep further down required the folder to still exist,
-                # so it never fired and the API kept serving dead video URLs.
-                if job_id.startswith("saas_"):
-                    saas_jobs.pop(job_id[len("saas_"):], None)
-                for lock_key in [key for key in clip_operation_locks if key[0] == job_id]:
-                    clip_operation_locks.pop(lock_key, None)
-                job_state_locks.pop(job_id, None)
-                job_resume_locks.pop(job_id, None)
+                if not os.path.exists(job_path):
+                    _forget_job(job_id)
 
             # Cleanup thumbnail sessions (TTL-based; created_at added at creation).
             for sid, session in list(thumbnail_sessions.items()):
@@ -1552,7 +1596,8 @@ async def cleanup_jobs():
             for filename in os.listdir(UPLOAD_DIR):
                 file_path = os.path.join(UPLOAD_DIR, filename)
                 try:
-                    if os.path.abspath(file_path) in protected_uploads:
+                    if (os.path.abspath(file_path) in protected_uploads
+                            or filename.startswith(tuple(missing_project_states))):
                         continue
                     if now - os.path.getmtime(file_path) > JOB_RETENTION_SECONDS:
                         if os.path.isdir(file_path):
@@ -1996,7 +2041,9 @@ async def run_job(job_id, job_data):
                 # Start S3 upload only after local result validation succeeded.
                 if not job_data.get("parent_job_id"):
                     loop = asyncio.get_event_loop()
-                    loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
+                    job_data["artifact_upload"] = loop.run_in_executor(
+                        None, upload_job_artifacts, output_dir, job_id,
+                    )
             else:
                 _mark_job_status(job_id, 'failed', error_summary="No metadata file generated.", resumable=True)
                 _append_log(job_id, "No metadata file generated.", level="error", category="result", important=True)
@@ -3530,6 +3577,185 @@ def _short_source(job, folder):
     return None
 
 
+class ProjectSettings(BaseModel):
+    pinned: Optional[bool] = None
+    days: Optional[Literal[1, 3, 7, 30]] = None
+
+
+class ProjectRemoval(BaseModel):
+    target: Literal["original", "project"]
+    # Confirm the exact version the user saw in the dialog.
+    activity: float = Field(ge=0, allow_inf_nan=False)
+
+
+def _project(job_id):
+    _safe_id(job_id)
+    ids = library.groups(jobs).get(job_id)
+    if not ids or job_id not in ids:
+        raise HTTPException(404, "Projekt nicht gefunden.")
+    try:
+        folder, policy = _project_state(job_id, ids)
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(404, "Projektordner nicht verfügbar.") from exc
+    return folder, ids, policy
+
+
+def _project_original(job, folder, *, check_manifest=False):
+    """Only our local copy may be freed. Never remove a result or clean edit."""
+    try:
+        source = _short_source(job, str(folder))
+    except HTTPException:
+        return None
+    if not source or not library.ordinary(source):
+        return None
+    path = Path(source)
+    if path.suffix.lower() not in {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}:
+        return None
+    if job.get("input_path"):
+        return path
+    names = set()
+    for clip in (job.get("result") or {}).get("clips", []):
+        if not isinstance(clip, dict):
+            return None
+        names.update(_metadata_clip_filenames(clip))
+    names.update(_referenced_files(_coerce_layer_store(_load_clip_layers(str(folder)))))
+    # Avoid loading the entire transcript for every project on every poll.
+    # Recheck the authoritative metadata immediately before a removal.
+    for manifest in folder.glob("*_metadata.json") if check_manifest else ():
+        data = _read_json(str(manifest))
+        if not isinstance(data, dict):
+            return None
+        for key in ("shorts", "long_videos"):
+            for clip in data.get(key) or []:
+                names.update(_metadata_clip_filenames(clip))
+    if path.name.casefold() in {name.casefold() for name in names}:
+        return None
+    return path
+
+
+def _project_row(job_id, ids):
+    folder, policy = _project_state(job_id, ids)
+    job = jobs[job_id]
+    folders = []
+    preview = None
+    total = longs = 0
+    for key in ids:
+        try:
+            directory = library.job_directory(OUTPUT_DIR, key)
+        except ValueError:
+            continue
+        folders.append(directory)
+        for clip, name in library.media_files(directory, jobs[key]):
+            is_long = clip.get("video_type") == "long"
+            if preview is None or is_long:
+                preview = f"/videos/{key}/{quote(name)}"
+            total += 1
+            longs += int(is_long)
+    original = _project_original(job, folder)
+    uploads = [original] if original and job.get("input_path") else []
+    return ({
+        "id": job_id, "title": library.project_title(job),
+        "status": job["status"], "busy": policy.busy,
+        "duration": job.get("video_duration_seconds"), "preview": preview,
+        "shorts": total - longs, "longs": longs,
+        "pinned": policy.pinned, "activity": policy.activity, "expires": policy.expires,
+        "seconds": policy.seconds, "damaged": policy.damaged,
+        "original_bytes": original.stat().st_size if original and job["status"] == "completed"
+        and any(library.media_files(folder, job)) else 0,
+    }, folders, uploads)
+
+
+@app.get("/api/projects")
+async def list_projects():
+    rows = []
+    for root, ids in library.groups(jobs).items():
+        if root not in ids:
+            continue
+        try:
+            rows.append(_project_row(root, ids))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            # One stale project must not hide the rest of the library.
+            continue
+    snapshot = await asyncio.to_thread(library.inventory, OUTPUT_DIR, rows)
+    snapshot["now"] = _now_ts()
+    return snapshot
+
+
+def _save_project_policy(folder, policy, *, pinned=None, days=None):
+    if policy.damaged:
+        raise HTTPException(409, "Speichereinstellungen sind beschädigt. Automatisches Löschen ist pausiert.")
+    _safe_write_json(str(folder / library.POLICY_FILE), {
+        "pinned": policy.pinned if pinned is None else pinned,
+        "seconds": days * library.DAY if days is not None else policy.seconds,
+        "activity": _now_ts(),
+    })
+
+
+@app.patch("/api/projects/{job_id}")
+async def update_project(job_id: str, req: ProjectSettings):
+    folder, _, policy = _project(job_id)
+    if req.days is None and req.pinned is None:
+        raise HTTPException(422, "Aufbewahrungszeit oder Pin fehlt.")
+    _save_project_policy(folder, policy, pinned=req.pinned, days=req.days)
+    return {"success": True}
+
+
+@app.post("/api/projects/{job_id}/open")
+async def open_project(job_id: str):
+    folder, _, policy = _project(job_id)
+    job = jobs[job_id]
+    if not policy.damaged:
+        _save_project_policy(folder, policy)
+    if not job.get("result") and job.get("status") == "completed":
+        _refresh_job_result(job_id, str(folder))
+    return _build_status_payload(job)
+
+
+@app.post("/api/projects/{job_id}/remove")
+async def remove_project(job_id: str, req: ProjectRemoval):
+    folder, ids, policy = _project(job_id)
+    job = jobs[job_id]
+    if policy.busy or policy.damaged or policy.activity != req.activity:
+        raise HTTPException(409, "Projekt ist aktiv oder wurde geändert. Bitte aktualisieren.")
+    if policy.pinned and req.target == "project":
+        raise HTTPException(409, "Bitte zuerst die Fixierung aufheben.")
+    original = _project_original(job, folder, check_manifest=True)
+    if req.target == "original":
+        if not original or job["status"] != "completed" or not any(library.media_files(folder, job)):
+            raise HTTPException(409, "Es gibt kein separat entfernbares Original.")
+        _save_project_policy(folder, policy)
+        try:
+            original.unlink()
+        except OSError as exc:
+            raise HTTPException(409, "Das Original ist gerade nicht löschbar.") from exc
+        return {"success": True}
+
+    # Validate the entire group before removing anything. No await between
+    # validation and deletion: another edit cannot acquire a lock mid-operation.
+    targets = []
+    for key in ids:
+        try:
+            path = library.job_directory(OUTPUT_DIR, key)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "Projektordner nicht verfügbar.") from exc
+        state = _read_json(str(path / JOB_STATE_FILENAME))
+        if (not isinstance(state, dict) or state.get("job_id") != key
+                or state.get("parent_job_id") != jobs[key].get("parent_job_id")
+                or state.get("status") in ACTIVE_JOB_STATUSES):
+            raise HTTPException(409, "Projekt konnte nicht sicher zugeordnet werden.")
+        targets.append((key, path))
+    try:
+        for key, path in sorted(targets, key=lambda pair: pair[0] == job_id):
+            _write_tombstone(key, jobs[key])
+            shutil.rmtree(path)
+            _forget_job(key)
+        if original and job.get("input_path"):
+            original.unlink(missing_ok=True)
+    except OSError as exc:
+        raise HTTPException(409, "Nicht alle Dateien konnten gelöscht werden. Bitte aktualisieren.") from exc
+    return {"success": True}
+
+
 def _short_parent(job_id, clip_index):
     job = _get_job(_safe_id(job_id))
     if not job or job.get("status") != "completed":
@@ -3807,9 +4033,11 @@ async def download_all_clips(job_id: str):
                 zf.write(path, arcname=arcname)
 
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, build_zip)
+    with _read_project(job_id):
+        await loop.run_in_executor(None, build_zip)
 
-    return FileResponse(
+    return ProjectDownload(
+        job_id,
         zip_path,
         media_type="application/zip",
         filename=f"openshorts_clips_{job_id[:8]}.zip",
@@ -3845,7 +4073,7 @@ async def download_clip(job_id: str, clip_index: int):
     if not inside_output_dir or not os.path.isfile(path) or os.path.getsize(path) <= 0:
         raise HTTPException(status_code=404, detail="Clip file not found")
 
-    return FileResponse(path, media_type="video/mp4", filename=filename)
+    return ProjectDownload(job_id, path, media_type="video/mp4", filename=filename)
 
 
 class HookRequest(BaseModel):
@@ -4142,7 +4370,8 @@ async def post_to_socials(req: SocialPostRequest):
                     print(f"📡 Sending to Upload-Post for platforms: {req.platforms}")
                     return client.post(url, headers=headers, data=data_payload, files=files)
 
-        response = await asyncio.get_running_loop().run_in_executor(None, _do_upload)
+        with _read_project(req.job_id):
+            response = await asyncio.get_running_loop().run_in_executor(None, _do_upload)
 
         if response.status_code not in [200, 201, 202]: # Added 201
              print(f"❌ Upload-Post Error: {response.text}")

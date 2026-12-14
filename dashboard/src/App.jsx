@@ -5,6 +5,9 @@ import MediaInput from './components/MediaInput';
 import ResultCard from './components/ResultCard';
 import LongVideoResult from './components/LongVideoResult';
 import { useShortBatches } from './useShortBatches';
+import { FolderOpen } from 'lucide-react';
+import { useProjects } from './useProjects';
+import ProjectLibrary from './components/ProjectLibrary';
 import SubtitleModal from './components/SubtitleModal';
 import { subtitleRequest } from './captions/subtitleRequest';
 import ProcessingAnimation from './components/ProcessingAnimation';
@@ -182,7 +185,7 @@ const statusTone = (status) => {
   return 'bg-primary/10 border-primary/20 text-primary';
 };
 
-const Sidebar = ({ activeTab, setActiveTab }) => (
+const Sidebar = ({ activeTab, setActiveTab, projectCount, expiringCount }) => (
   <div className="w-20 lg:w-64 bg-surface border-r border-white/5 flex flex-col h-full shrink-0 transition-all duration-300">
     <div className="p-6 flex items-center gap-3">
       <div className="w-8 h-8 bg-white/5 rounded-lg flex items-center justify-center shrink-0 overflow-hidden border border-white/5">
@@ -198,6 +201,17 @@ const Sidebar = ({ activeTab, setActiveTab }) => (
       >
         <LayoutDashboard size={20} />
         <span className="font-medium hidden lg:block">Clip Generator</span>
+      </button>
+
+      <button
+        onClick={() => setActiveTab('projects')}
+        aria-label="Meine Projekte" title="Meine Projekte"
+        className={`relative w-full flex items-center gap-3 px-3 py-3 rounded-xl transition-colors ${activeTab === 'projects' ? 'bg-primary/10 text-primary' : 'text-zinc-400 hover:text-white hover:bg-white/5'}`}
+      >
+        <FolderOpen size={20} />
+        <span className="font-medium hidden lg:block">Meine Projekte</span>
+        {projectCount > 0 && <span className="ml-auto hidden rounded-md bg-white/10 px-2 py-0.5 text-xs lg:block">{projectCount}</span>}
+        {expiringCount > 0 && <span className="absolute right-1 top-1 size-2 rounded-full bg-amber-400" />}
       </button>
 
       <button
@@ -309,6 +323,7 @@ function App() {
   const processRequestRef = useRef({ generation: 0, requestId: null });
   const [processingMedia, setProcessingMedia] = useState(null);
   const [activeTab, setActiveTab] = useState('dashboard'); // dashboard, settings
+  const library = useProjects(activeTab, status, status === 'complete' ? results : null, shortBatches.active);
   // AI Shorts and YouTube Studio stay mounted (hidden) once opened. Unmounting
   // them on a tab switch threw away a running, paid generation and its result.
   const [openedTabs, setOpenedTabs] = useState(() => new Set());
@@ -321,6 +336,7 @@ function App() {
   // Bulk subtitles: apply one style to every clip of the job
   const [showBulkSubtitles, setShowBulkSubtitles] = useState(false);
   const [bulkSubProgress, setBulkSubProgress] = useState({ running: false, current: 0, total: 0, errors: 0 });
+  const switchingBlocked = ['queued', 'processing'].includes(status) || shortBatches.active || bulkSubProgress.running;
   // Outcome of the last bulk run, so partial failures are actually reported.
   const [bulkSubResult, setBulkSubResult] = useState(null); // {total, failed: [{index, message}], cancelled}
   // Set while a bulk run should stop; the sequential loop checks it per clip.
@@ -760,6 +776,21 @@ function App() {
     localStorage.removeItem(SESSION_KEY);
   };
 
+  const openSavedProject = (data) => {
+    processRequestRef.current = { generation: processRequestRef.current.generation + 1, requestId: null };
+    setJobId(data.job_id);
+    setResults(data.result || null);
+    setJobMeta(data);
+    setLogs(data.logs || []);
+    setProcessingMedia(data.source_url ? { type: 'url', payload: data.source_url } : null);
+    setConnectionIssue(null);
+    setSyncedTime(0);
+    setIsSyncedPlaying(false);
+    setSessionRecovered(false);
+    setStatus(({ completed: 'complete', failed: 'error' })[data.status] || data.status);
+    setActiveTab('dashboard');
+  };
+
   const handleBulkSubtitles = async (options) => {
     if (!jobId || !bulkTargets.length) return;
     const total = bulkTargets.length;
@@ -898,7 +929,8 @@ function App() {
 
   return (
     <div className="flex h-screen bg-background overflow-hidden selection:bg-primary/30">
-      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
+      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab}
+        projectCount={library.projects.length} expiringCount={library.expiring.length} />
 
       <main className="flex-1 flex flex-col h-full overflow-hidden relative">
         {/* Background Gradients */}
@@ -909,7 +941,7 @@ function App() {
         {/* Top Header */}
         <header className="h-16 border-b border-white/5 bg-background/50 backdrop-blur-md flex items-center justify-between px-6 shrink-0 z-10">
           <div className="flex items-center gap-4">
-            {status !== 'idle' && (
+            {status !== 'idle' && activeTab !== 'projects' && (
               <button
                 onClick={handleReset}
                 title={shortBatches.active ? 'Laufende Shorts unter dem Long Video ansehen oder abbrechen' : undefined}
@@ -948,6 +980,15 @@ function App() {
             )}
           </div>
         </header>
+
+        {activeTab !== 'projects' && library.expiring.length > 0 && (
+          <button onClick={() => setActiveTab('projects')}
+            className="mx-4 mt-2 flex items-center gap-2 rounded-xl border border-amber-400/20 bg-amber-400/10 px-4 py-3 text-left text-sm text-amber-200">
+            <AlertTriangle className="shrink-0" size={17} />
+            {library.expiring.length === 1 ? 'Ein Projekt wird bald gelöscht.' : 'Mehrere Projekte werden bald gelöscht.'}
+            <span className="ml-auto font-semibold">Aufbewahrung prüfen</span>
+          </button>
+        )}
 
         {/* Session Recovery Banner */}
         {sessionRecovered && (
@@ -1191,6 +1232,17 @@ function App() {
             </div>
           )}
 
+          {activeTab === 'projects' && (
+            <ProjectLibrary library={library} currentId={jobId} switchingBlocked={switchingBlocked}
+              onOpen={openSavedProject}
+              onNew={() => { handleReset(); setActiveTab('dashboard'); }}
+              onRemoved={(id, target) => {
+                if (id !== jobId) return;
+                if (target === 'project') handleReset();
+                else shortBatches.refresh();
+              }} />
+          )}
+
           {/* View: Dashboard (Idle) */}
           {activeTab === 'dashboard' && status === 'idle' && (
             <div className="h-full overflow-y-auto custom-scrollbar">
@@ -1205,6 +1257,16 @@ function App() {
                     </p>
                   </div>
 
+                  {library.projects.length > 0 && (
+                    <button onClick={() => setActiveTab('projects')}
+                      className="flex w-full items-center gap-3 rounded-xl border border-sky-400/20 bg-sky-400/5 p-4 text-left hover:bg-sky-400/10">
+                      <FolderOpen className="shrink-0 text-sky-300" size={20} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-medium text-sky-300">Gespeicherte Projekte anzeigen · {library.projects.length}</span>
+                        <span className="mt-1 block truncate text-sm text-white">{library.projects[0].title}</span>
+                      </span>
+                    </button>
+                  )}
                   <MediaInput onProcess={handleProcess} isProcessing={status === 'processing' || status === 'queued'} />
 
                   <div className="flex items-center justify-center gap-8 text-zinc-500 text-sm">
