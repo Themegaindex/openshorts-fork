@@ -36,6 +36,7 @@ CPU processing is available; supported GPU paths depend on your installed video/
 | Python | **3.11** for the documented setup and lightweight tests. |
 | Node.js | **Node 24 LTS recommended**, with npm. The locked Vite **8.3.6** declares `^20.19.0 \|\| >=22.12.0`. Node 18 is unsupported. |
 | FFmpeg | Both `ffmpeg` and `ffprobe` on `PATH`. |
+| Studio captions | A local Chromium, Chrome or Edge installation. Alternatively run `python -m playwright install chromium` in the backend environment. Docker includes Chromium. |
 | Git | Required to clone the project and reproduce historical comparisons. |
 | AI credentials | Configure the services needed by your selected workflow in dashboard Settings. |
 
@@ -121,6 +122,14 @@ Dashboard: **http://localhost:5175**. API: **http://127.0.0.1:8000**. Both publi
 4. Configure S3 or publishing integrations only if you intend to use them. Review destinations and account settings before uploading or publishing.
 
 YouTube availability depends on platform restrictions and yt-dlp compatibility. Browser cookies are optional and sensitive; browser access is opt-in and applies to the machine running the backend. See [.env.example](.env.example) for the supported options.
+
+### Project library
+
+**Meine Projekte** lists saved local projects after a restart, even without browser session data. **Weiterbearbeiten** reopens the latest version and renews its retention period. A long edit and its derived Shorts share one expiration date. Browsing the list leaves the timer unchanged.
+
+Choose 24 hours, 3, 7 or 30 days per project. The default is 24 hours (`JOB_RETENTION_SECONDS`). The dashboard warns during the final two hours. Pinning prevents automatic removal. After confirmation, **Speicher optimieren** removes the local source copy. This rules out creating further Shorts from the full source or unused footage.
+
+**Shorts erstellen** creates vertical clips from the original, the finished long edit or unused scenes. The workflow reuses word timestamps and matching scores. Gemini selection may incur charges. Captions can inherit the existing style, use new settings or be omitted.
 
 ## Configuration
 

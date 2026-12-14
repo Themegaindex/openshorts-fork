@@ -44,8 +44,9 @@ import longform
 import video_encoding
 import whisper_runtime
 from youtube_download import (
-    YouTubeDownloadError, max_download_bytes, open_youtube_dl, youtube_auth_attempts,
-    youtube_base_options, youtube_failure_message,
+    DownloadSizeExceeded, YouTubeDownloadError, YouTubeTransfer, open_youtube_dl,
+    youtube_auth_attempts, youtube_base_options, youtube_failure_message,
+    youtube_format_spec, youtube_video_formats,
 )
 
 # OS advisory file locks for the shared ETA history (_job_stats_file_lock).
@@ -1224,7 +1225,8 @@ def _selection_limits(video_duration):
     )
 
 
-def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=None):
+def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=None, *,
+                              search=None, detail_windows=None):
     if isinstance(payload, BaseModel):
         payload = payload.model_dump()
 
@@ -1244,8 +1246,11 @@ def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=Non
             continue
 
         try:
-            start = round(max(0.0, float(clip["start"])), 3)
-            end = round(min(max_end, float(clip["end"])), 3)
+            a, b = float(clip["start"]), float(clip["end"])
+            if not (math.isfinite(a) and math.isfinite(b)):
+                continue
+            start = round(max(0.0, a), 3)
+            end = round(min(max_end, b), 3)
         except (KeyError, TypeError, ValueError):
             continue
 
@@ -1268,14 +1273,17 @@ def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=Non
 
         # Snap onto word boundaries + surrounding silence: the LLM's second
         # guesses are approximate, the Whisper timestamps are ground truth.
-        if words:
+        if words and search is None:
             start, end = snap_clip_to_words(start, end, words, max_end)
             duration = round(end - start, 3)
 
-        clip_key = (start, end)
-        if clip_key in seen_ranges:
-            continue
-        seen_ranges.add(clip_key)
+        # A derived batch checks the supplied window ID before reserving
+        # a source range. A wrong ID must not suppress a valid later match.
+        if search is None:
+            clip_key = (start, end)
+            if clip_key in seen_ranges:
+                continue
+            seen_ranges.add(clip_key)
 
         normalized_shorts.append({
             "start": start,
@@ -1292,6 +1300,8 @@ def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=Non
         raise ValueError("Gemini did not return any valid clips after validation.")
 
     clip_limit = max(1, int(max_clips if max_clips is not None else GEMINI_MAX_CLIPS))
+    if search is not None:
+        return {"shorts": search.select(normalized_shorts, detail_windows, words, max_end, clip_limit)}
     return {"shorts": choose_distinct_clips(normalized_shorts, max_clips=clip_limit)}
 
 
@@ -1879,6 +1889,7 @@ def _make_ytdlp_progress_hooks():
             return
         total_bytes = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
         downloaded = data.get("downloaded_bytes") or 0
+        track = "audio" if (data.get("info_dict") or {}).get("vcodec") == "none" else "video"
         if not total_bytes:
             # Unknown total size: a percentage is impossible, but received
             # bytes are real work. Without marking them the download
@@ -1894,13 +1905,13 @@ def _make_ytdlp_progress_hooks():
             if downloaded > seen_bytes.get(file_key, 0):
                 seen_bytes[file_key] = downloaded
                 JOB_REPORTER.heartbeat(
-                    f"Downloading video... {downloaded / 1_000_000:.1f} MB "
+                    f"Downloading {track}... {downloaded / 1_000_000:.1f} MB "
                     "(total size unknown)",
                     counts_as_work=True,
                     category="download",
                 )
             else:
-                JOB_REPORTER.heartbeat(message="Downloading video...", category="download")
+                JOB_REPORTER.heartbeat(message=f"Downloading {track}...", category="download")
             return
         percent = max(0.0, min(100.0, (downloaded / total_bytes) * 100.0))
         now = time.time()
@@ -1915,7 +1926,7 @@ def _make_ytdlp_progress_hooks():
             phase_eta = float(yt_dlp_eta) + _estimated_merge_seconds(JOB_REPORTER.video_duration)
         JOB_REPORTER.progress(
             percent * 0.98,
-            message=f"Downloading video... {percent:.1f}%",
+            message=f"Downloading {track}... {percent:.1f}%",
             important=bucket % 2 == 0,
             eta_seconds=phase_eta,
             eta_is_estimated=phase_eta is not None,
@@ -2022,6 +2033,9 @@ def download_youtube_video(url, output_dir=".", resume=False):
     print(f"🔍 Debug: yt-dlp version: {yt_dlp.version.__version__}")
     print("📥 Downloading video from YouTube...")
     step_start_time = time.time()
+    base_options = youtube_base_options()
+    max_bytes = base_options['max_filesize']
+    limit_gb = max_bytes / 1024 ** 3
     download_progress_hook, download_postprocessor_hook = _make_ytdlp_progress_hooks()
 
     # The pre-flight quality probe uses the same sessions and JS runtime.
@@ -2033,15 +2047,14 @@ def download_youtube_video(url, output_dir=".", resume=False):
         'socket_timeout': 30,
         'retries': 10,
         'fragment_retries': 10,
-        **youtube_base_options(),
-        'progress_hooks': [download_progress_hook],
+        **base_options,
         'postprocessor_hooks': [download_postprocessor_hook],
     }
 
     # --- Smart retry: probe both configs and keep the one offering the best
     # --- quality. YouTube silently limits some clients/cookie states to the
     # --- muxed 360p format; without this check we'd process mush without warning.
-    probe_results = []  # (attempt_name, attempt_opts, info, max_height)
+    probe_results = []
     errors = []
     for attempt_name, auth_options in auth_attempts:
         attempt_opts = {**_COMMON_YDL_OPTS, **auth_options}
@@ -2055,23 +2068,17 @@ def download_youtube_video(url, output_dir=".", resume=False):
             ):
                 with open_youtube_dl(attempt_opts, yt_dlp.YoutubeDL) as ydl:
                     probe = ydl.extract_info(url, download=False)
-            # Check if we actually got video formats (not just images/storyboards)
-            formats = probe.get('formats') or []
-            video_formats = [
-                f for f in formats
-                if f.get('vcodec', 'none') != 'none'
-                and f.get('protocol') != 'mhtml'
-                and f.get('ext') != 'mhtml'
-            ]
+            video_formats, eligible = youtube_video_formats(probe.get('formats') or [], max_bytes)
             if not video_formats:
                 print(f"⚠️ {attempt_name}: No video formats found, trying next mode...")
                 continue
-            max_height = max((f.get('height') or 0) for f in video_formats)
-            print(f"✅ {attempt_name}: Found {len(video_formats)} video formats (best: {max_height}p)")
-            probe_results.append((attempt_name, attempt_opts, probe, max_height))
+            offered_height = max(f.get('height') or 0 for f in video_formats)
+            heights = {f.get('height') or 0 for f in eligible}
+            max_height = max(heights, default=0)
+            print(f"✅ {attempt_name}: {len(eligible)} of {len(video_formats)} video formats within the size limit.")
+            probe_results.append((attempt_name, attempt_opts, probe, heights, offered_height))
             if max_height >= 1080:
                 break
-            print(f"⚠️ {attempt_name}: best offered is only {max_height}p — probing next mode for higher quality...")
         except Exception as e:
             errors.append(e)
             print(f"⚠️ {attempt_name} failed: {youtube_failure_message([e])}")
@@ -2079,17 +2086,9 @@ def download_youtube_video(url, output_dir=".", resume=False):
     if not probe_results:
         raise YouTubeDownloadError(youtube_failure_message(errors)) from None
 
-    attempt_name, attempt_opts, info, best_height = max(probe_results, key=lambda item: item[3])
-    _COMMON_YDL_OPTS.update(attempt_opts)
-    print(f"🎯 Downloading via {attempt_name} (best available: {best_height}p)")
-    if 0 < best_height < 720:
-        JOB_REPORTER.warning(
-            f"YouTube only offered {best_height}p for this video — clips will look soft. "
-            "Fix: re-export cookies from a FRESH incognito session (log in, open "
-            "youtube.com/robots.txt, export, close the window and never reuse it) "
-            "and update yt-dlp (pip install -U yt-dlp), then re-process.",
-            category="download",
-        )
+    attempt_name, attempt_opts, info, heights, offered_height = max(
+        probe_results, key=lambda item: max(item[3], default=-1),
+    )
 
     # Publish the duration from the probe: every ETA below the download scales
     # with it, and waiting for the post-download probe would leave the whole
@@ -2106,36 +2105,61 @@ def download_youtube_video(url, output_dir=".", resume=False):
     video_title = info.get('title', 'youtube_video')
     sanitized_title = sanitize_filename(video_title)
     
-    output_template = os.path.join(output_dir, f'{sanitized_title}.%(ext)s')
+    output_template = os.path.join(".", f'{sanitized_title}.%(ext)s')
     expected_file = os.path.join(output_dir, f'{sanitized_title}.mp4')
+    if resume and os.path.exists(expected_file) and _reusable_merged_download(expected_file):
+        print("✅ Reusing the already complete merged source video.")
+        JOB_REPORTER.progress(100.0, message="Download already complete.", important=True, category="download")
+        return expected_file, sanitized_title
+    if not heights:
+        raise YouTubeDownloadError(
+            f"No complete YouTube format fits the {limit_gb:g} GB download limit per file. "
+            "Use a shorter video or raise OPENSHORTS_MAX_DOWNLOAD_GB."
+        )
     if os.path.exists(expected_file):
-        if resume and _reusable_merged_download(expected_file):
-            print("✅ Reusing the already complete merged source video.")
-            JOB_REPORTER.progress(100.0, message="Download already complete.", important=True, category="download")
-            return expected_file, sanitized_title
         os.remove(expected_file)
         print("🗑️  Removed existing file before downloading video")
-    
-    best_format = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio/bestvideo+bestaudio/best[ext=mp4]/best'
-    hd_format = ('bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/'
-                 'bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best')
 
-    # YouTube answers a mid-stream 403 when it refuses to keep serving a request.
-    # Repeating it unchanged only earns the same 403, so every fallback drops one
-    # of the two things that provoke it: the multi-gigabyte 4K format, and the
-    # signed-in session. A short pause between attempts lets the block expire.
-    download_attempts = [(_COMMON_YDL_OPTS, best_format, f"best available ({best_height}p)")]
-    if best_height > 1080:
-        download_attempts.append((_COMMON_YDL_OPTS, hd_format, "1080p"))
-    if _COMMON_YDL_OPTS.get('cookiefile') is not None or _COMMON_YDL_OPTS.get('cookiesfrombrowser'):
-        download_attempts.append(
-            ({**_COMMON_YDL_OPTS, 'cookiefile': None, 'cookiesfrombrowser': None}, hd_format, "1080p without cookies"))
+    best_height = max(heights)
+    print(f"🎯 Downloading via {attempt_name} (best available: {best_height}p)")
+    if best_height < offered_height:
+        JOB_REPORTER.warning(
+            f"The {limit_gb:g} GB limit per file rules out {offered_height}p. "
+            f"Trying up to {best_height}p instead.",
+            category="download",
+        )
+    elif 0 < best_height < 720:
+        JOB_REPORTER.warning(
+            f"YouTube only offered {best_height}p for this video — clips will look soft. "
+            "Fix: re-export cookies from a FRESH incognito session (log in, open "
+            "youtube.com/robots.txt, export, close the window and never reuse it) "
+            "and update yt-dlp (pip install -U yt-dlp), then re-process.",
+            category="download",
+        )
 
-    for index, (attempt_opts, format_spec, attempt_label) in enumerate(download_attempts):
+    height = best_height
+    excluded = set()
+    refresh_formats = False
+
+    def public_formats(options):
+        with JOB_REPORTER.operation("YouTube public format check",
+                                    timeout_seconds=YTDLP_PROBE_STALL_SECONDS,
+                                    message="Checking smaller public formats.", category="download"):
+            with open_youtube_dl(options, yt_dlp.YoutubeDL) as ydl:
+                public = ydl.extract_info(url, download=False)
+        _, eligible = youtube_video_formats(public.get("formats") or [], max_bytes, excluded)
+        return public, {f.get("height") or 0 for f in eligible}
+
+    attempt_label = f"best available ({best_height}p)"
+    while True:
+        transfer = YouTubeTransfer(output_dir, max_bytes)
         ydl_opts = {
             **attempt_opts,
-            'format': format_spec,
+            'format': youtube_format_spec(max_bytes, height, excluded),
             'outtmpl': output_template,
+            'paths': transfer.paths,
+            'match_filter': transfer.track_selection,
+            'progress_hooks': [transfer.check_progress, download_progress_hook],
             'merge_output_format': 'mp4',
             # A resume must reuse the format files a killed run already finished.
             # Overwriting them would re-download gigabytes just to redo the merge.
@@ -2152,44 +2176,76 @@ def download_youtube_video(url, output_dir=".", resume=False):
             ):
                 with open_youtube_dl(ydl_opts, yt_dlp.YoutubeDL) as ydl:
                     ydl.download([url])
+        except DownloadSizeExceeded as e:
+            reason = str(e)
         except Exception as e:
-            is_last_attempt = index == len(download_attempts) - 1
-            if is_last_attempt or not _is_youtube_refusal(e):
+            # Transfer refusals can depend on the session. A size failure
+            # instead needs a smaller format, even on an anonymous resume.
+            authenticated = attempt_opts.get('cookiefile') is not None or attempt_opts.get('cookiesfrombrowser')
+            if not _is_youtube_refusal(e) or (height <= 1080 and not authenticated):
                 message = youtube_failure_message([e])
                 if message != str(e):
                     raise YouTubeDownloadError(message) from None
                 raise
-            next_label = download_attempts[index + 1][2]
+            if height > 1080:
+                height = 1080
+                next_label = "1080p"
+            else:
+                attempt_opts = {**attempt_opts, 'cookiefile': None, 'cookiesfrombrowser': None}
+                refresh_formats = True
+                next_label = f"{height}p without cookies"
             JOB_REPORTER.warning(
                 f"YouTube refused the download ({attempt_label}): {e}. "
                 f"Retrying with {next_label} in {YTDLP_REFUSAL_BACKOFF_SECONDS}s.",
                 category="download",
             )
             print(f"⚠️ YouTube refused the {attempt_label} download — falling back to {next_label}.")
+            attempt_label = next_label
             time.sleep(YTDLP_REFUSAL_BACKOFF_SECONDS)
             continue
+        else:
+            downloaded_file = _find_downloaded_video(output_dir, sanitized_title)
+            if downloaded_file:
+                break
+            # yt-dlp can silently skip a stream before the first progress
+            # hook, especially on resume. Audio and .part files never count.
+            reason = f"No complete video file was produced (per-file download limit: {limit_gb:g} GB)."
 
-        downloaded_file = _find_downloaded_video(output_dir, sanitized_title)
-        if downloaded_file:
-            break
-        # yt-dlp skips a format above max_filesize without raising and leaves
-        # only the other per-format file (often the audio track). Using that
-        # as the source would run the whole job on an audio file.
-        limit_gb = max_download_bytes() / 1024 ** 3
-        if index == len(download_attempts) - 1:
+        # A successful public transfer needs no extra probe. On a size
+        # failure its track IDs and heights may differ from the first probe.
+        if refresh_formats:
+            info, heights = public_formats(attempt_opts)
+            refresh_formats = False
+        # A failed audio track needs a different audio format, not a smaller
+        # picture. Exclude the missing track and keep the best remaining height.
+        # Without a unique failed track, strictly lower the resolution instead.
+        failed = next(iter(transfer.pending)) if len(transfer.pending) == 1 else None
+        if (failed and failed not in excluded and re.fullmatch(r'[\w.-]+', failed)
+                and any(f.get('format_id') == failed for f in info.get('formats') or [])):
+            excluded.add(failed)
+            _, eligible = youtube_video_formats(info['formats'], max_bytes, excluded)
+            heights = {f.get('height') or 0 for f in eligible}
+            next_height = max((h for h in heights if h <= height), default=None)
+        else:
+            next_height = max((h for h in heights if 0 < h < height), default=None)
+        if next_height is None and (attempt_opts.get("cookiefile") is not None
+                                    or attempt_opts.get("cookiesfrombrowser")):
+            # The first >=1080p probe stops early. A size skip can still
+            # leave lower-resolution public formats that were never probed.
+            attempt_opts = dict(_COMMON_YDL_OPTS, cookiefile=None, cookiesfrombrowser=None)
+            info, heights = public_formats(attempt_opts)
+            next_height = max((h for h in heights if h <= height), default=None)
+        if next_height is None:
             raise YouTubeDownloadError(
-                f"The download finished without a complete video file. The most likely cause "
-                f"is the {limit_gb:g} GB download limit: yt-dlp skips larger files without an "
-                "error. Use a shorter video, a lower-resolution source, or raise "
-                "OPENSHORTS_MAX_DOWNLOAD_GB."
+                f"{reason} No other complete format is available. "
+                "Check the download log or raise OPENSHORTS_MAX_DOWNLOAD_GB if the file is too large."
             )
-        next_label = download_attempts[index + 1][2]
         JOB_REPORTER.warning(
-            f"The {attempt_label} download ended without a complete video file "
-            f"(most likely above the {limit_gb:g} GB limit). Retrying with {next_label}.",
+            f"{attempt_label}: {reason} Trying another format up to {next_height}p with the {limit_gb:g} GB limit.",
             category="download",
         )
-        print(f"⚠️ {attempt_label} download incomplete — falling back to {next_label}.")
+        height = next_height
+        attempt_label = f"up to {height}p"
 
     step_end_time = time.time()
     JOB_REPORTER.progress(100.0, message="Download complete.", important=True, category="download")
@@ -3299,6 +3355,8 @@ def get_viral_clips(
     video_title=None,
     *,
     defer_terminal_error=False,
+    search=None,
+    cached_scores=None,
 ):
     print("🤖  Analyzing with Gemini...")
 
@@ -3340,9 +3398,23 @@ def get_viral_clips(
         _save_json_checkpoint(output_dir, video_title, "analysis_windows", {"windows": windows})
 
     attempt_specs = _gemini_attempt_specs()
-    scored_windows, scored_input_ids, skipped_score_ids, attempts, all_costs = _run_score_stage(
-        windows, transcript_language, video_duration, output_dir, video_title,
-    )
+    # Only reuse a score for exactly the same window and transcript. A
+    # remapped long edit has its own timeline and must be scored separately.
+    reused = []
+    if search is not None and cached_scores and cached_scores.get("windows") == windows:
+        reused = cached_scores.get("scored_windows") or []
+    reused_ids = {row["id"] for row in reused}
+    pending = [w for w in windows if w["id"] not in reused_ids]
+    if pending:
+        scored_windows, scored_input_ids, skipped_score_ids, attempts, all_costs = _run_score_stage(
+            pending, transcript_language, video_duration, output_dir, video_title,
+        )
+    else:
+        scored_windows, scored_input_ids, skipped_score_ids, attempts, all_costs = [], set(), set(), [], []
+    if reused:
+        scored_windows = reused + scored_windows
+        scored_input_ids.update(reused_ids)
+        JOB_REPORTER.progress(45, message=f"Reused {len(reused_ids)} saved scores from the source.")
 
     if not scored_windows:
         error_message = "Gemini could not score any transcript windows."
@@ -3373,8 +3445,16 @@ def get_viral_clips(
         if window["id"] not in by_id:
             by_id[window["id"]] = window
     shortlist_limit, max_clips = _selection_limits(video_duration)
-    shortlisted = list(by_id.values())[:shortlist_limit]
     shortlist_lookup = {window["id"]: window for window in windows}
+    if search is not None:
+        max_clips = min(search.count or 10, max_clips)
+        if search.count:
+            shortlist_limit = min(shortlist_limit, max_clips * 2 + 1)
+        shortlisted = search.details(by_id.values(), shortlist_lookup, words, shortlist_limit)
+        if not shortlisted:
+            raise ValueError("No unused speech fits this length. Try another source or length.")
+    else:
+        shortlisted = list(by_id.values())[:shortlist_limit]
     if output_dir and video_title:
         _save_json_checkpoint(output_dir, video_title, "analysis_shortlist", {
             "windows": shortlisted,
@@ -3383,8 +3463,8 @@ def get_viral_clips(
             "long_video_policy": float(video_duration) >= GEMINI_LONG_VIDEO_SECONDS,
         })
 
-    detailed_windows = []
-    for item in shortlisted:
+    detailed_windows = list(shortlisted) if search is not None else []
+    for item in ([] if search is not None else shortlisted):
         full_window = shortlist_lookup.get(item["id"], item)
         detail_start = max(0.0, float(full_window["start"]) - 20.0)
         detail_end = min(float(video_duration), float(full_window["end"]) + 20.0)
@@ -3549,7 +3629,7 @@ def get_viral_clips(
     try:
         normalized_payload = _normalize_shorts_payload(
             {"shorts": collected_clips}, video_duration, words=words,
-            max_clips=max_clips,
+            max_clips=max_clips, search=search, detail_windows=detailed_windows,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         error_message = f"Gemini clips failed validation: {exc}"

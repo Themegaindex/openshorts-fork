@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from video_formats import EVEN_PAD_FILTER
 import caption_fonts
 import caption_placement
+import studio_captions
 import video_encoding
 import whisper_runtime
 
@@ -98,8 +99,13 @@ def remap_transcript_segments(transcript, selected_segments):
             clipped_start = min(source_end, max(source_start, word_start))
             clipped_end = min(source_end, max(clipped_start, word_end))
             mapped_word = dict(source_word)
-            mapped_word["start"] = output_offset + clipped_start - source_start
-            mapped_word["end"] = output_offset + clipped_end - source_start
+            # Subtract first so the first token of an edit lands exactly on
+            # the cut, even when output_offset is a fractional second.
+            mapped_word["start"] = output_offset + (clipped_start - source_start)
+            mapped_word["end"] = output_offset + (clipped_end - source_start)
+            if not mapped_words and remapped["segments"]:
+                # A cut can begin on a Whisper continuation fragment.
+                mapped_word["word"] = " " + str(mapped_word.get("word", "")).lstrip()
             mapped_words.append(mapped_word)
 
         remapped["segments"].append({
@@ -241,6 +247,8 @@ def generate_srt_from_video(video_path, output_path, max_chars=20, max_duration=
     cap.release()
 
     def write(path, opts):
+        if opts.get("preset") in studio_captions.PRESETS:
+            return generate_studio(transcript, 0, duration, path, **opts)
         if style == "karaoke":
             return generate_ass(transcript, 0, duration, path, max_chars, max_duration, **opts)
         if opts.get("placement") is not None:
@@ -257,15 +265,10 @@ def generate_srt_from_video(video_path, output_path, max_chars=20, max_duration=
     return written
 
 
-def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0,
-                         fits=None):
+def _clip_words(transcript, clip_start, clip_end):
     """
-    Flatten transcript words for a clip range and group them into short blocks
-    suitable for vertical video. Returns a list of blocks; each block is a list
-    of {'word', 'start', 'end'} dicts with times relative to the clip.
-
-    ``fits`` (portrait) starts a new block when the next word would make the
-    block more lines high than the layout allows.
+    Flatten, deduplicate and clip transcript words, returning clip-relative
+    timestamps shared by all subtitle layouts.
 
     Continuation fragments are merged defensively here too, because transcripts
     from old jobs on disk store unmerged tokens (the leading space is still
@@ -349,6 +352,13 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
             min(words[index]['end'], next_start),
         )
 
+    return words
+
+
+def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0,
+                         fits=None):
+    """Greedy SRT/ASS grouping, including the portrait line limit."""
+    words = _clip_words(transcript, clip_start, clip_end)
     blocks = []
     current_block = []
     block_start = None
@@ -373,6 +383,15 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
     if current_block:
         blocks.append(current_block)
     return blocks
+
+
+def generate_studio(transcript, clip_start, clip_end, output_path, **options):
+    """Keep short spoken phrases together without bridging a pause."""
+    words = _clip_words(transcript, clip_start, clip_end)
+    if not words:
+        return False
+    return studio_captions.write_plan(words, output_path, duration=float(clip_end) - float(clip_start),
+                                      **options)
 
 
 def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, max_duration=2.0):
@@ -1825,12 +1844,12 @@ def layer_encode_tier(subtitle_filter):
 
 def build_layer_command(video_path, output_path, subtitle_filter=None,
                         hook_png=None, hook_x=0, hook_y=0, hook_entrance=False,
-                        video_args=None):
+                        video_args=None, studio_origin=None):
     """Build ONE FFmpeg command that burns subtitles and/or a hook overlay in
     a single encode pass — chaining separate encodes would double the wait
     and stack generation loss. hook_entrance animates the hook in (slide-up
     with ease-out + fade) instead of having it pop into existence."""
-    if not subtitle_filter and not hook_png:
+    if not subtitle_filter and not hook_png and studio_origin is None:
         raise ValueError("At least one layer (subtitles or hook) is required")
 
     cmd = ['ffmpeg', '-y', '-i', video_path]
@@ -1843,6 +1862,13 @@ def build_layer_command(video_path, output_path, subtitle_filter=None,
         cmd.extend(['-loop', '1', '-i', hook_png])
     elif hook_png:
         cmd.extend(['-i', hook_png])
+
+    if studio_origin is not None:
+        cmd.extend(['-f', 'image2pipe', '-framerate', str(studio_captions.FPS),
+                    '-c:v', 'png', '-i', 'pipe:0'])
+        caption_input = 2 if hook_png else 1
+        x, y = studio_origin
+        subtitle_filter = f"[{caption_input}:v]overlay={int(x)}:{int(y)}:eof_action=pass:repeatlast=0"
 
     # libass draws straight into the source's 4:2:0 frame. A yuv444p round
     # trip used to run here. On a 4K60 Neon Sweep burn it changed caption-
@@ -1880,6 +1906,11 @@ def build_layer_command(video_path, output_path, subtitle_filter=None,
             f"{hook_pre}[0:v]{subtitle_filter}[v0];"
             f"[v0]{hook_src}overlay={int(hook_x)}:{y_value}{overlay_opts}[v1];"
             f"[v1]{EVEN_PAD_FILTER}{subtitle_suffix}[vout]",
+            '-map', '[vout]', '-map', '0:a?',
+        ])
+    elif studio_origin is not None:
+        cmd.extend([
+            '-filter_complex', f"[0:v]{subtitle_filter},{EVEN_PAD_FILTER}{subtitle_suffix}[vout]",
             '-map', '[vout]', '-map', '0:a?',
         ])
     elif hook_png:
@@ -1941,11 +1972,17 @@ def burn_layers(video_path, output_path, subtitle_path=None, burn_opts=None,
                 hook_png=None, hook_x=0, hook_y=0, hook_entrance=False):
     """Render subtitles and/or a hook overlay onto video_path in one pass."""
     subtitle_filter = None
-    if subtitle_path:
+    studio = str(subtitle_path).endswith(".captions")
+    runner = None
+    studio_origin = None
+    if studio:
+        runner, studio_origin = studio_captions.runner(subtitle_path, probe_frame_size(video_path))
+    elif subtitle_path:
         subtitle_filter = build_subtitle_filter(subtitle_path, **(burn_opts or {}))
 
     def _build(attempt):
         cmd = build_layer_command(video_path, output_path,
+                                  studio_origin=studio_origin,
                                   subtitle_filter=subtitle_filter,
                                   hook_png=hook_png, hook_x=hook_x, hook_y=hook_y,
                                   hook_entrance=hook_entrance,
@@ -1957,7 +1994,8 @@ def burn_layers(video_path, output_path, subtitle_path=None, burn_opts=None,
     try:
         result = video_encoding.run_encode(
             _build,
-            tier=layer_encode_tier(subtitle_filter),
+            tier=layer_encode_tier(studio or subtitle_filter),
+            runner=runner,
             label="Layer burn",
             output_path=output_path,
             warn=_log,

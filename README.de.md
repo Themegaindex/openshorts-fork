@@ -36,6 +36,7 @@ CPU-Verarbeitung ist möglich; GPU-Pfade hängen von der installierten Video-/ML
 | Python | **3.11** für die beschriebene Einrichtung und schlanke Tests. |
 | Node.js | **Node 24 LTS empfohlen**, mit npm. Das fixierte Vite **8.3.6** verlangt `^20.19.0 \|\| >=22.12.0`. Node 18 wird nicht unterstützt. |
 | FFmpeg | `ffmpeg` und `ffprobe` müssen auf `PATH` liegen. |
+| Studio-Untertitel | Lokales Chromium, Chrome oder Edge. Alternativ im Backend-Environment `python -m playwright install chromium` ausführen. Docker enthält Chromium. |
 | Git | Für Clone und historische Vergleiche. |
 | KI-Zugangsdaten | Die für den gewählten Workflow benötigten Dienste in den Dashboard-Einstellungen konfigurieren. |
 
@@ -121,6 +122,14 @@ Dashboard: **http://localhost:5175**. API: **http://127.0.0.1:8000**. Beide ver�
 4. S3 und Publishing-Integrationen nur bei Bedarf konfigurieren. Vor Uploads oder Veröffentlichungen Ziel und Kontoeinstellungen prüfen.
 
 YouTube-Verfügbarkeit hängt von Plattformbeschränkungen und yt-dlp-Kompatibilität ab. Browser-Cookies sind optional und sensibel; Browserzugriff muss ausdrücklich aktiviert werden und betrifft den Backend-Rechner. Optionen stehen in [.env.example](.env.example).
+
+### Meine Projekte
+
+Nach einem Neustart zeigt **Meine Projekte** die lokal gespeicherten Aufträge auch ohne gespeicherte Browsersitzung. **Weiterbearbeiten** öffnet den letzten Stand und verlängert die Aufbewahrung. Ein Long Video und seine daraus erzeugten Shorts teilen sich die Frist. Die reine Listenansicht verlängert sie nicht.
+
+Pro Projekt stehen 24 Stunden, 3, 7 oder 30 Tage zur Wahl. Die Standardfrist beträgt 24 Stunden (`JOB_RETENTION_SECONDS`). In den letzten zwei Stunden erscheint im Dashboard eine Warnung. **Anpinnen** schützt die Gruppe vor automatischer Löschung. **Speicher optimieren** entfernt nach Bestätigung nur die lokale Originalkopie. Neue Shorts aus dem gesamten Original und ungenutzten Szenen sind danach nicht mehr möglich.
+
+Über **Shorts erstellen** lassen sich weitere Hochformatclips aus dem Original, dem fertigen Long Video oder ungenutzten Szenen erstellen. Der Dialog verwendet die vorhandenen Wortzeiten und passende Bewertungen erneut. Für die Auswahl über Gemini können Kosten anfallen. Die Untertitel lassen sich übernehmen, neu konfigurieren oder weglassen.
 
 ## Konfiguration
 

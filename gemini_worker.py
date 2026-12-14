@@ -176,7 +176,7 @@ Choose the BEST short clips from these shortlisted candidate windows.
 
 CLIP RULES:
 - Return only valid JSON.
-- Each clip must be 15 to 60 seconds long, in absolute seconds from the start of the source video.
+- Each clip must be {clip_min_seconds} to {clip_max_seconds} seconds long, in absolute seconds from the start of the source video.
 - Stay within the candidate window boundaries.
 - THE 2-SECOND RULE: the clip MUST open on its strongest moment. If the first
   2 seconds would not stop a cold viewer from scrolling, move the start or skip the clip.
@@ -721,7 +721,11 @@ def main() -> int:
         "longform_plan_v2": LONGFORM_PLAN_V2_PROMPT_TEMPLATE,
         "longform_review": LONGFORM_REVIEW_PROMPT_TEMPLATE,
     }[args.mode]
+    # The batch and single-window rescue carry the same duration controls.
+    window = payload["windows"][0] if args.mode == "detail" and payload.get("windows") else {}
     prompt = template.format(
+        clip_min_seconds=window.get("min_seconds", 15),
+        clip_max_seconds=window.get("max_seconds", 60),
         video_duration=payload["video_duration"],
         language=language,
         windows_json=json.dumps(payload.get("windows", []), ensure_ascii=False),

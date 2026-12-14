@@ -1,5 +1,5 @@
 """
-Fast pre-flight probe: what maximum resolution does YouTube offer for a URL?
+Fast pre-flight probe: what resolution is available within the download limit?
 
 Run as a short subprocess by app.py BEFORE a job starts, so the user can decide
 to abort (and e.g. refresh cookies) instead of burning 20+ minutes of
@@ -16,7 +16,7 @@ import os
 import sys
 
 from dotenv import load_dotenv
-from youtube_download import open_youtube_dl, youtube_auth_attempts, youtube_base_options
+from youtube_download import open_youtube_dl, youtube_auth_attempts, youtube_base_options, youtube_video_formats
 
 load_dotenv()
 
@@ -64,15 +64,8 @@ def main() -> int:
             try:
                 with open_youtube_dl(opts, yt_dlp.YoutubeDL) as ydl:
                     info = ydl.extract_info(args.url, download=False)
-                formats = info.get('formats') or []
-                heights = [
-                    f.get('height') or 0
-                    for f in formats
-                    if f.get('vcodec', 'none') != 'none'
-                    and f.get('protocol') != 'mhtml'
-                    and f.get('ext') != 'mhtml'
-                ]
-                max_height = max(heights, default=0)
+                _, eligible = youtube_video_formats(info.get('formats') or [], opts['max_filesize'])
+                max_height = max((f.get('height') or 0 for f in eligible), default=0)
                 if max_height > result["max_height"]:
                     result["max_height"] = max_height
                     result["mode"] = mode

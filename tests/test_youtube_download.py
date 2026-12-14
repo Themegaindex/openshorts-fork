@@ -136,6 +136,74 @@ def test_download_limit_is_configurable_with_a_safe_default(monkeypatch, configu
     assert youtube.youtube_base_options()['max_filesize'] == int(expected_gb * 1024 ** 3)
 
 
+@pytest.mark.parametrize('video_size,ceiling,excluded,expected', [
+    (101, 1080, (), '248+140'),  # Prefer a fitting 1080p WebM over 720p MP4.
+    (100, 1080, (), '399+140'),  # A 100-byte video and 20-byte audio both fit.
+    (None, 1080, (), '399+140'),  # An estimate alone cannot establish oversize.
+    (100, 720, (), '398+140'),
+    (100, 1080, ('140',), '399+139'),
+    (100, 1080, ('248', '399'), '398+140'),
+    (100, 1080, ('140', '139'), '18'),  # Only the combined file fits.
+])
+def test_real_ytdlp_selects_complete_format_under_each_file_limit(video_size, ceiling, excluded, expected):
+    yt_dlp = pytest.importorskip('yt_dlp')
+    formats = [
+        dict(format_id='399', ext='mp4', vcodec='av01', acodec='none', height=1080,
+             filesize=video_size, filesize_approx=120),
+        dict(format_id='248', ext='webm', vcodec='vp9', acodec='none', height=1080, filesize=98),
+        dict(format_id='398', ext='mp4', vcodec='av01', acodec='none', height=720, filesize=100),
+        dict(format_id='140', ext='m4a', vcodec='none', acodec='mp4a', filesize=20, abr=128),
+        dict(format_id='139', ext='m4a', vcodec='none', acodec='mp4a', filesize=10, abr=48),
+        dict(format_id='141', ext='m4a', vcodec='none', acodec='mp4a', filesize=101, abr=256),
+        dict(format_id='18', ext='mp4', vcodec='avc1', acodec='mp4a', height=360, filesize=60),
+        dict(format_id='22', ext='mp4', vcodec='avc1', acodec='mp4a', height=720, filesize=120),
+    ]
+    for fmt in formats:
+        fmt['url'] = 'https://example.invalid/stream'
+    options = {'format': youtube.youtube_format_spec(100, ceiling, excluded), 'quiet': True, 'cachedir': False}
+    with yt_dlp.YoutubeDL(options, auto_init=False) as ydl:
+        selected = ydl.process_ie_result({
+            'id': 'test', 'title': 'Test', 'extractor': 'youtube', 'extractor_key': 'Youtube',
+            'formats': formats,
+        }, download=False)
+    assert selected['format_id'] == expected
+
+
+def test_finished_only_transfer_checks_real_size_before_accepting(tmp_path):
+    transfer = youtube.YouTubeTransfer(tmp_path, 100)
+    track = {"format_id": "18"}
+    transfer.track_selection(track, incomplete=False)
+    with pytest.raises(youtube.DownloadSizeExceeded):
+        transfer.check_progress({"status": "finished", "info_dict": track, "total_bytes": 101})
+    assert transfer.pending == {"18"}
+    transfer.check_progress({"status": "finished", "info_dict": track, "downloaded_bytes": 100})
+    assert not transfer.pending
+
+
+def test_real_ytdlp_keeps_combined_format_partials_separate(tmp_path):
+    yt_dlp = pytest.importorskip('yt_dlp')
+    paths = []
+    for fid in ('22', '18'):
+        transfer = youtube.YouTubeTransfer(tmp_path, 100)
+        options = {
+            'outtmpl': 'source.%(ext)s', 'paths': transfer.paths, 'match_filter': transfer.track_selection,
+            'format': youtube.youtube_format_spec(100), 'quiet': True, 'cachedir': False,
+        }
+        with yt_dlp.YoutubeDL(options, auto_init=False) as ydl:
+            def skip_download(filename, info, **kwargs):
+                paths.append(filename)
+                return False, False
+
+            ydl.dl = skip_download
+            ydl.process_ie_result({
+                'id': 'test', 'title': 'Test', 'extractor': 'youtube', 'extractor_key': 'Youtube',
+                'formats': [dict(format_id=fid, url='https://example.invalid/stream', ext='mp4',
+                                 vcodec='avc1', acodec='mp4a', height=360)],
+            }, download=True)
+        assert transfer.pending == {fid}
+    assert len(set(paths)) == 2
+
+
 @pytest.mark.parametrize('message,expected', [
     ("Sign in to confirm you’re not a bot", 'YouTube requires sign-in'),
     ('Could not copy Chrome cookie database', 'Fully close'),
@@ -197,3 +265,30 @@ def test_quality_probe_uses_env_cookies_and_same_js_runtime(monkeypatch, tmp_pat
     assert json.loads(capsys.readouterr().out)['max_height'] == 1080
     assert len(seen) == 1
     assert not (tmp_path / 'must-not-be-created.txt').exists()
+
+
+def test_quality_probe_only_counts_video_that_fits_the_limit(monkeypatch, capsys):
+    monkeypatch.setenv('OPENSHORTS_MAX_DOWNLOAD_GB', '2')
+    monkeypatch.setattr(quality_probe, 'youtube_auth_attempts', lambda: [('anonymous-fallback', {})])
+    monkeypatch.setattr(sys, 'argv', ['quality_probe.py', '--url', 'https://www.youtube.com/watch?v=test'])
+
+    class FakeYDL:
+        def __init__(self, options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def extract_info(self, url, download):
+            return {'formats': [
+                {'vcodec': 'av1', 'height': 1080, 'filesize': 2 * 1024 ** 3 + 1},
+                {'vcodec': 'av1', 'height': 480, 'filesize': 2 * 1024 ** 3},
+                {'vcodec': 'none', 'acodec': 'aac', 'filesize': 100},
+            ]}
+
+    monkeypatch.setitem(sys.modules, 'yt_dlp', SimpleNamespace(YoutubeDL=FakeYDL))
+    assert quality_probe.main() == 0
+    assert json.loads(capsys.readouterr().out)['max_height'] == 480

@@ -9,6 +9,7 @@ cookies.txt
 # Runtime data. Recreated by the Dockerfile; copying it in would bloat the
 # build context with every clip ever rendered.
 output/
+Untertitel-Vorschau/
 uploads/
 
 # Git

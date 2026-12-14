@@ -41,6 +41,92 @@ def youtube_base_options():
     return options
 
 
+def youtube_video_formats(formats, max_bytes, excluded=()):
+    """Return the offered videos and those that can fit the per-file cap.
+
+    A video-only stream needs a separate audio file. Never add their sizes,
+    and don't reject a format based on a bitrate estimate (filesize_approx).
+    """
+    def fits(fmt):
+        return fmt.get('format_id') not in excluded and (fmt.get('filesize') or 0) <= max_bytes
+
+    audio = [f for f in formats if f.get('vcodec') == 'none' and f.get('acodec', 'none') != 'none']
+    videos = [
+        f for f in formats
+        if f.get('vcodec', 'none') != 'none'
+        and f.get('protocol') != 'mhtml' and f.get('ext') != 'mhtml'
+        and (f.get('acodec') != 'none' or audio)
+    ]
+    has_audio = any(fits(f) for f in audio)
+    eligible = [
+        f for f in videos if fits(f)
+        and (f.get('acodec') != 'none' or has_audio)
+    ]
+    return videos, eligible
+
+
+def youtube_format_spec(max_bytes, max_height=None, excluded=()):
+    """Apply the cap to each stream of yt-dlp's fresh format list before pairing."""
+    def choices(height):
+        video = f'bestvideo{height}'
+        combined = f'best{height}[vcodec!=none][acodec!=none]'
+        return (
+            f'{video}[ext=mp4]+bestaudio[ext=m4a]/{video}[ext=mp4]+bestaudio/'
+            f'{video}+bestaudio/{combined}[ext=mp4]/{combined}'
+        )
+
+    # Prefer the resolution established by the quality probe across containers.
+    # A refreshed session may no longer offer that exact height.
+    if max_height:
+        spec = choices(f'[height={max_height}]') + '/' + choices(f'[height<={max_height}]')
+    else:
+        spec = choices('')
+    # The group filter applies to every alternative, including the last one.
+    # '?' allows unknown sizes, which are checked during the transfer.
+    # Quote numeric IDs too. yt-dlp compares unquoted 140 as a float to '140'.
+    skip = ''.join(f'[format_id!="{fid}"]' for fid in sorted(excluded) if re.fullmatch(r'[\w.-]+', fid))
+    return f'({spec})[filesize<=?{max_bytes}]{skip}'
+
+
+class DownloadSizeExceeded(YouTubeDownloadError):
+    """The transfer revealed a file larger than the per-file cap."""
+
+
+class YouTubeTransfer:
+    """Track the streams of one yt-dlp attempt, including silent skips."""
+
+    def __init__(self, output_dir, max_bytes):
+        self.paths = {'home': os.fspath(output_dir)}
+        self.max_bytes = max_bytes
+        self.pending = set()
+
+    def track_selection(self, info, *, incomplete):
+        # yt-dlp runs match_filter again with the selected streams immediately
+        # before it prepares filenames. Split tracks already get .f<ID> names.
+        if incomplete:
+            return
+        tracks = info.get('requested_formats')
+        if not tracks:
+            # Combined formats would otherwise append to the same Title.mp4.part.
+            # yt-dlp moves a completed file back to the normal job directory.
+            fid = info.get('format_id') or ''
+            if re.fullmatch(r'[\w.-]+', fid):
+                self.paths['temp'] = f'muxed_{fid}'
+        self.pending = {f['format_id'] for f in tracks or [info] if f.get('format_id')}
+
+    def check_progress(self, data):
+        fid = (data.get('info_dict') or {}).get('format_id')
+        if data.get('status') in ('downloading', 'finished'):
+            # Ranged HTTP requests check max_filesize one chunk at a time,
+            # but Content-Range can reveal the full size on the first chunk.
+            # External downloaders and existing tracks may only report finished.
+            if max(data.get('downloaded_bytes') or 0, data.get('total_bytes') or 0) > self.max_bytes:
+                self.pending = {fid} if fid else set()
+                raise DownloadSizeExceeded(f"Stream exceeds the {self.max_bytes / 1024 ** 3:g} GB download limit.")
+            if data['status'] == 'finished':
+                self.pending.discard(fid)
+
+
 def youtube_auth_attempts(project_dir=None):
     """Only read a browser when explicitly configured; never combine sessions."""
     project_dir = Path(project_dir or Path(__file__).resolve().parent)
