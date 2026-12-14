@@ -1,0 +1,14 @@
+Google Fonts · Unveränderte Webfonts, Latein
+
+anton-400.woff2   https://fonts.gstatic.com/s/anton/v27/1Ptgg87LROyAm3Kz-C8.woff2
+anton-LICENSE.txt   https://raw.githubusercontent.com/google/fonts/main/ofl/anton/OFL.txt
+barlowcondensed-900.woff2   https://fonts.gstatic.com/s/barlowcondensed/v13/HTxwL3I-JCGChYJ8VI-L6OO_au7B45L0z3bWuQ.woff2
+barlowcondensed-LICENSE.txt   https://raw.githubusercontent.com/google/fonts/main/ofl/barlowcondensed/OFL.txt
+lilitaone-400.woff2   https://fonts.gstatic.com/s/lilitaone/v17/i7dPIFZ9Zz-WBtRtedDbYEF8RQ.woff2
+lilitaone-LICENSE.txt   https://raw.githubusercontent.com/google/fonts/main/ofl/lilitaone/OFL.txt
+outfit-500.woff2   https://fonts.gstatic.com/s/outfit/v15/QGYvz_MVcBeNP4NJtEtq.woff2
+outfit-LICENSE.txt   https://raw.githubusercontent.com/google/fonts/main/ofl/outfit/OFL.txt
+playfairdisplay-800.woff2   https://fonts.gstatic.com/s/playfairdisplay/v40/nuFRD-vYSZviVYUb_rj3ij__anPXDTnCjmHKM4nYO7KN_iiUXtHA-Q.woff2
+playfairdisplay-LICENSE.txt   https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/OFL.txt
+yellowtail-400.woff2   https://fonts.gstatic.com/s/yellowtail/v25/OZpGg_pnoDtINPfRIlLohlvHwQ.woff2
+yellowtail-LICENSE.txt   https://raw.githubusercontent.com/google/fonts/main/apache/yellowtail/LICENSE.txt

@@ -1224,7 +1224,8 @@ def _selection_limits(video_duration):
     )
 
 
-def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=None):
+def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=None, *,
+                              search=None, detail_windows=None):
     if isinstance(payload, BaseModel):
         payload = payload.model_dump()
 
@@ -1244,8 +1245,11 @@ def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=Non
             continue
 
         try:
-            start = round(max(0.0, float(clip["start"])), 3)
-            end = round(min(max_end, float(clip["end"])), 3)
+            a, b = float(clip["start"]), float(clip["end"])
+            if not (math.isfinite(a) and math.isfinite(b)):
+                continue
+            start = round(max(0.0, a), 3)
+            end = round(min(max_end, b), 3)
         except (KeyError, TypeError, ValueError):
             continue
 
@@ -1268,14 +1272,17 @@ def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=Non
 
         # Snap onto word boundaries + surrounding silence: the LLM's second
         # guesses are approximate, the Whisper timestamps are ground truth.
-        if words:
+        if words and search is None:
             start, end = snap_clip_to_words(start, end, words, max_end)
             duration = round(end - start, 3)
 
-        clip_key = (start, end)
-        if clip_key in seen_ranges:
-            continue
-        seen_ranges.add(clip_key)
+        # A derived batch checks the supplied window ID before reserving
+        # a source range. A wrong ID must not suppress a valid later match.
+        if search is None:
+            clip_key = (start, end)
+            if clip_key in seen_ranges:
+                continue
+            seen_ranges.add(clip_key)
 
         normalized_shorts.append({
             "start": start,
@@ -1292,6 +1299,8 @@ def _normalize_shorts_payload(payload, video_duration, words=None, max_clips=Non
         raise ValueError("Gemini did not return any valid clips after validation.")
 
     clip_limit = max(1, int(max_clips if max_clips is not None else GEMINI_MAX_CLIPS))
+    if search is not None:
+        return {"shorts": search.select(normalized_shorts, detail_windows, words, max_end, clip_limit)}
     return {"shorts": choose_distinct_clips(normalized_shorts, max_clips=clip_limit)}
 
 
@@ -3299,6 +3308,8 @@ def get_viral_clips(
     video_title=None,
     *,
     defer_terminal_error=False,
+    search=None,
+    cached_scores=None,
 ):
     print("🤖  Analyzing with Gemini...")
 
@@ -3340,9 +3351,23 @@ def get_viral_clips(
         _save_json_checkpoint(output_dir, video_title, "analysis_windows", {"windows": windows})
 
     attempt_specs = _gemini_attempt_specs()
-    scored_windows, scored_input_ids, skipped_score_ids, attempts, all_costs = _run_score_stage(
-        windows, transcript_language, video_duration, output_dir, video_title,
-    )
+    # Only reuse a score for exactly the same window and transcript. A
+    # remapped long edit has its own timeline and must be scored separately.
+    reused = []
+    if search is not None and cached_scores and cached_scores.get("windows") == windows:
+        reused = cached_scores.get("scored_windows") or []
+    reused_ids = {row["id"] for row in reused}
+    pending = [w for w in windows if w["id"] not in reused_ids]
+    if pending:
+        scored_windows, scored_input_ids, skipped_score_ids, attempts, all_costs = _run_score_stage(
+            pending, transcript_language, video_duration, output_dir, video_title,
+        )
+    else:
+        scored_windows, scored_input_ids, skipped_score_ids, attempts, all_costs = [], set(), set(), [], []
+    if reused:
+        scored_windows = reused + scored_windows
+        scored_input_ids.update(reused_ids)
+        JOB_REPORTER.progress(45, message=f"Reused {len(reused_ids)} saved scores from the source.")
 
     if not scored_windows:
         error_message = "Gemini could not score any transcript windows."
@@ -3373,8 +3398,16 @@ def get_viral_clips(
         if window["id"] not in by_id:
             by_id[window["id"]] = window
     shortlist_limit, max_clips = _selection_limits(video_duration)
-    shortlisted = list(by_id.values())[:shortlist_limit]
     shortlist_lookup = {window["id"]: window for window in windows}
+    if search is not None:
+        max_clips = min(search.count or 10, max_clips)
+        if search.count:
+            shortlist_limit = min(shortlist_limit, max_clips * 2 + 1)
+        shortlisted = search.details(by_id.values(), shortlist_lookup, words, shortlist_limit)
+        if not shortlisted:
+            raise ValueError("No unused speech fits this length. Try another source or length.")
+    else:
+        shortlisted = list(by_id.values())[:shortlist_limit]
     if output_dir and video_title:
         _save_json_checkpoint(output_dir, video_title, "analysis_shortlist", {
             "windows": shortlisted,
@@ -3383,8 +3416,8 @@ def get_viral_clips(
             "long_video_policy": float(video_duration) >= GEMINI_LONG_VIDEO_SECONDS,
         })
 
-    detailed_windows = []
-    for item in shortlisted:
+    detailed_windows = list(shortlisted) if search is not None else []
+    for item in ([] if search is not None else shortlisted):
         full_window = shortlist_lookup.get(item["id"], item)
         detail_start = max(0.0, float(full_window["start"]) - 20.0)
         detail_end = min(float(video_duration), float(full_window["end"]) + 20.0)
@@ -3549,7 +3582,7 @@ def get_viral_clips(
     try:
         normalized_payload = _normalize_shorts_payload(
             {"shorts": collected_clips}, video_duration, words=words,
-            max_clips=max_clips,
+            max_clips=max_clips, search=search, detail_windows=detailed_windows,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         error_message = f"Gemini clips failed validation: {exc}"

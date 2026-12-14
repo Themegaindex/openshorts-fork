@@ -28,6 +28,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from s3_uploader import upload_job_artifacts, upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
 from video_formats import CANONICAL_OUTPUT_FORMATS, normalize_output_format
+from short_selection import ShortSearch
 from security import confined_path, validate_id, upload_suffix, validate_youtube_url, download_public_media
 from security_http import MediaFiles, SecurityBoundaryMiddleware, configured_origins
 
@@ -726,6 +727,10 @@ def _serialize_job(job: dict) -> dict:
         "analysis_coverage",
         "archive_status",
         "job_type",
+        "parent_job_id",
+        "parent_clip_index",
+        "short_source",
+        "requested_count",
     }
     for key in allowed_keys:
         if key in job:
@@ -843,6 +848,19 @@ def _mark_job_status(job_id: str, status: str, *, error_summary: Optional[str] =
         job["eta_state"] = "calculating"
         job["auto_resume_pending"] = False
     elif status in TERMINAL_JOB_STATUSES:
+        if status == "failed" and job.get("parent_job_id"):
+            # The worker may have finished a clip between two supervisor
+            # polls. Only trust its atomically published batch manifest.
+            manifest = os.path.join(job["output_dir"], "highlights_metadata.json")
+            if os.path.isfile(manifest):
+                try:
+                    result = _build_result_from_metadata(job_id, manifest, job["output_dir"])
+                    if result:
+                        job["result"] = result
+                except (OSError, ValueError, TypeError, AttributeError):
+                    # Preserve the last successful poll even if this batch's
+                    # files were damaged before the server restarted.
+                    job.setdefault("warnings", []).append("Could not recover the final Shorts manifest.")
         finished_at = float(job.get("finished_at") or now)
         job["finished_at"] = finished_at
         started_at = job.get("started_at")
@@ -864,7 +882,7 @@ def _mark_job_status(job_id: str, status: str, *, error_summary: Optional[str] =
     elif error_summary is not None:
         job["error_summary"] = error_summary
     if resumable is not None:
-        job["is_resumable"] = resumable
+        job["is_resumable"] = resumable and not job.get("parent_job_id")
     _persist_job_state(job_id)
 
 
@@ -979,8 +997,9 @@ def _apply_job_event(job_id: str, event: dict) -> None:
 
     if event_type == "error" and message:
         job["error_summary"] = message
-        job["status"] = "failed"
-        job["is_resumable"] = True
+        if not job.get("parent_job_id"):
+            job["status"] = "failed"
+        job["is_resumable"] = not job.get("parent_job_id")
 
     if event_type == "summary" and event.get("status") == "completed":
         job["worker_summary_received"] = True
@@ -1111,7 +1130,12 @@ def _recover_jobs_from_disk() -> None:
         # persisted "pending" badge without a live task/token behind it.
         state["auto_resume_pending"] = False
         state.pop("auto_resume_token", None)
-        if state.get("status") in ACTIVE_JOB_STATUSES:
+        if state.get("status") in ACTIVE_JOB_STATUSES or (state.get("parent_job_id") and state.get("status") == "stalled"):
+            if state.get("parent_job_id"):
+                jobs[entry] = state
+                _mark_job_status(entry, "failed", error_summary="Server restarted. Create the Shorts again.",
+                                 resumable=False)
+                continue
             state["status"] = "stalled"
             state["stall_state"] = "stalled"
             state["is_resumable"] = True
@@ -1372,6 +1396,10 @@ async def heartbeat_monitor():
                 # A manual resume/cancel may have won while taskkill was running.
                 if job.get("status") != "stalled":
                     continue
+                if job.get("parent_job_id"):
+                    _mark_job_status(stalled_job_id, "failed", error_summary="Shorts stopped. Please retry.",
+                                     resumable=False)
+                    continue
                 budget = int(job.get("max_auto_resumes", MAX_AUTO_RESUMES))
                 used = int(job.get("auto_resume_count") or 0)
                 if used >= budget:
@@ -1400,6 +1428,27 @@ async def heartbeat_monitor():
             print(f"⚠️ Heartbeat monitor error: {e}")
 
 
+def _retained_short_projects(now):
+    """Keep edits, the source and their exclusion history on the same TTL."""
+    groups = {}
+    for job_id, job in jobs.items():
+        parent = job.get("parent_job_id")
+        if parent:
+            groups.setdefault(parent, {parent}).add(job_id)
+    retained = set()
+    for members in groups.values():
+        for job_id in members:
+            job = jobs.get(job_id, {})
+            try:
+                recent = now - os.path.getmtime(_storage_path(OUTPUT_DIR, job_id)) <= JOB_RETENTION_SECONDS
+            except (OSError, HTTPException):
+                recent = False
+            if recent or job.get("status") in ACTIVE_JOB_STATUSES or job.get("status") == "stalled":
+                retained.update(members)
+                break
+    return retained
+
+
 async def cleanup_jobs():
     """Background task to remove old jobs and files."""
     print("🧹 Cleanup task started.")
@@ -1409,10 +1458,11 @@ async def cleanup_jobs():
             now = time.time()
 
             protected_uploads = set()
+            retained_projects = _retained_short_projects(now)
             for job_id, job in list(jobs.items()):
                 status = job.get("status")
                 input_path = job.get("input_path")
-                if input_path and (status in ACTIVE_JOB_STATUSES or job.get("is_resumable")):
+                if input_path and (job_id in retained_projects or status in ACTIVE_JOB_STATUSES or job.get("is_resumable")):
                     protected_uploads.add(os.path.abspath(input_path))
 
             for job_id in os.listdir(OUTPUT_DIR):
@@ -1432,7 +1482,7 @@ async def cleanup_jobs():
                     continue
 
                 job = _get_job(job_id)
-                if job and job.get("status") in ACTIVE_JOB_STATUSES:
+                if job_id in retained_projects or (job and job.get("status") in ACTIVE_JOB_STATUSES):
                     continue
 
                 state_path = _job_state_path(job_id, job_path)
@@ -1944,8 +1994,9 @@ async def run_job(job_id, job_data):
                 _append_log(job_id, "Process finished successfully.", category="summary", important=True)
 
                 # Start S3 upload only after local result validation succeeded.
-                loop = asyncio.get_event_loop()
-                loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
+                if not job_data.get("parent_job_id"):
+                    loop = asyncio.get_event_loop()
+                    loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
             else:
                 _mark_job_status(job_id, 'failed', error_summary="No metadata file generated.", resumable=True)
                 _append_log(job_id, "No metadata file generated.", level="error", category="result", important=True)
@@ -2401,6 +2452,8 @@ async def _resume_job_internal(job_id: str, *, phase: Optional[str] = None,
     """Re-queue a stalled/failed job. Shared by the endpoint and the watchdog."""
     async with _get_job_resume_lock(job_id):
         job = _get_job(job_id)
+        if job and job.get("parent_job_id"):
+            raise HTTPException(status_code=409, detail="Start new Shorts from the long video.")
         if not job:
             if auto_token:
                 return {"job_id": job_id, "status": "skipped"}
@@ -2517,12 +2570,14 @@ async def resume_job(job_id: str, request: Request, body: Optional[ResumeRequest
 
 from editor import VideoEditor
 import caption_placement
+import studio_captions
 from subtitles import (
     burn_layers,
     generate_ass,
     generate_classic_ass,
     generate_srt,
     generate_srt_from_video,
+    generate_studio,
     probe_frame_size,
     remap_transcript_segments,
 )
@@ -2855,6 +2910,13 @@ async def _resolve_clip_layer_entry(
     returned — the store snapshot must not be written back after the encode.
     """
     async with _get_job_state_lock(job_id):
+        # A Shorts worker still owns the entire batch manifest and layer
+        # store until it exits. Editing a partial result would lose the edit
+        # on the very next clip and could leave the manifest pointing to a
+        # pruned render. Other job types retain their existing behaviour.
+        job = jobs.get(job_id, {})
+        if job.get("parent_job_id") and job.get("status") not in TERMINAL_JOB_STATUSES:
+            raise HTTPException(409, "Wait for the Shorts batch to finish before editing.")
         store, entry = _resolve_clip_layer_state(
             output_dir, clip_index, clip_data, requested_filename,
         )
@@ -2896,7 +2958,7 @@ async def _commit_clip_layer_state(
 # looks on a ten-clip job kept 50 orphaned videos until the whole job was
 # purged 24 hours later.
 _LAYERED_RENDER_RE = re.compile(r'^(?:subtitled|hook)_[A-Za-z0-9-]+_')
-_SUBTITLE_FILE_RE = re.compile(r'^subs_\d+_[A-Za-z0-9-]+\.(?:ass|srt)$')
+_SUBTITLE_FILE_RE = re.compile(r'^subs_\d+_[A-Za-z0-9-]+\.(?:ass|srt|captions)$')
 
 
 def _referenced_files(store: dict) -> set:
@@ -3145,9 +3207,7 @@ def _clip_layout_timeline(output_dir: str, clip_data: dict):
     return caption_placement.load_layout_timeline(clip_path)
 
 
-class SubtitleRequest(BaseModel):
-    job_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
-    clip_index: int = Field(ge=0)
+class SubtitleOptions(BaseModel):
     # auto: per caption block, the seam on stacked two-person scenes and the
     # bottom elsewhere. top/middle/bottom pin one place for the whole clip.
     # Portrait frames keep every place inside the Shorts safe zone.
@@ -3160,11 +3220,20 @@ class SubtitleRequest(BaseModel):
     bg_color: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
     bg_opacity: float = Field(default=0.0, ge=0.0, le=1.0)
     style: Literal["classic", "karaoke"] = "classic"
-    preset: Literal["custom", "neon_sweep", "neon_tube", "rainbow_word"] = "custom"
+    preset: Literal["custom", "neon_sweep", "neon_tube", "rainbow_word"] | studio_captions.Preset = "custom"
+    show_orbit: bool = True
+    show_heart: bool = True
+    show_streaks: bool = True
+    longform_mode: Optional[bool] = None
     highlight_color: str = Field(default="#FFD700", pattern=r"^#[0-9A-Fa-f]{6}$")
     effect: Literal["none", "glow", "pop", "box", "bounce"] = "none"
     base_opacity: float = Field(default=1.0, ge=0.05, le=1.0)
     uppercase: bool = False
+
+
+class SubtitleRequest(SubtitleOptions):
+    job_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+    clip_index: int = Field(ge=0)
     input_filename: Optional[str] = None
 
 @app.post("/api/subtitle")
@@ -3211,13 +3280,26 @@ async def _add_subtitles_locked(req: SubtitleRequest):
     layer_entry = await _resolve_clip_layer_entry(
         req.job_id, output_dir, req.clip_index, clip_data, requested_filename,
     )
+    candidate_entry = await _render_subtitle_entry(
+        req, output_dir, layer_entry, transcript, clip_data, video_type,
+    )
+    new_video_url = f"/videos/{req.job_id}/{candidate_entry['current_render']}"
+    await _commit_clip_layer_state(
+        req.job_id, output_dir, req.clip_index, candidate_entry, new_video_url,
+        metadata_path=json_files[0],
+    )
+    return {"success": True, "new_video_url": new_video_url}
+
+
+async def _render_subtitle_entry(req, output_dir, layer_entry, transcript, clip_data, video_type):
+    """Render without publishing. A batch worker commits each finished clip only once."""
     input_path = _clean_source_path(output_dir, layer_entry)
     clean_filename = os.path.basename(input_path)
         
     # Define outputs
     generation_id = uuid.uuid4().hex[:12]
-    # Signature presets are ASS renderers by definition. Keeping this defensive
-    # guard makes direct API clients safe even if they leave style at "classic".
+    # A preset implies timed captions even for clients that omit style.
+    studio = req.preset in studio_captions.PRESETS
     is_karaoke = req.style == "karaoke" or req.preset != "custom"
 
     # The ass filter runs on the clean source at its own size, so that file
@@ -3241,10 +3323,9 @@ async def _add_subtitles_locked(req: SubtitleRequest):
     # Square, landscape and long videos keep the legacy files; auto is the
     # bottom there.
     alignment = caption_placement.legacy_alignment(req.position)
-    # The placement lives in the stored file: a later hook or edit re-burns
-    # that same file. SRT cannot hold per-block places, so portrait is ASS.
-    is_ass = is_karaoke or placement is not None
-    srt_filename = f"subs_{req.clip_index}_{generation_id}.{'ass' if is_ass else 'srt'}"
+    # Both ASS and the Canvas timeline retain placement on later hook/edit burns.
+    extension = "captions" if studio else "ass" if is_karaoke or placement is not None else "srt"
+    srt_filename = f"subs_{req.clip_index}_{generation_id}.{extension}"
     srt_path = os.path.join(output_dir, srt_filename)
     # Auto may put captions at the top or on the seam, where a hook can sit.
     # One more file per hook slot keeps that slot free, so a hook added now or
@@ -3253,24 +3334,31 @@ async def _add_subtitles_locked(req: SubtitleRequest):
     hook_variants = {}
     if placement is not None and placement.position == caption_placement.POSITION_AUTO:
         hook_variants = {
-            slot: f"subs_{req.clip_index}_{generation_id}-hook-{slot}.ass"
+            slot: f"subs_{req.clip_index}_{generation_id}-hook-{slot}.{extension}"
             for slot in caption_placement.HOOK_SLOTS
         }
     hook_variant_paths = {slot: os.path.join(output_dir, name) for slot, name in hook_variants.items()}
 
-    # Style options shared by the karaoke ASS generator paths.
-    karaoke_opts = dict(
-        alignment=alignment, fontsize=req.font_size, font_name=req.font_name,
-        font_color=req.font_color, border_color=req.border_color,
-        border_width=req.border_width, highlight_color=req.highlight_color,
-        bg_color=req.bg_color, bg_opacity=req.bg_opacity,
-        effect=req.effect, base_opacity=req.base_opacity, uppercase=req.uppercase,
-        preset=req.preset,
-    )
-    if req.preset == "neon_tube":
-        # The tube contour and glow are sized for the frame they get burned
-        # into.
-        karaoke_opts["frame_size"] = frame_size
+    # Canvas presets carry their own defaults when called directly over the API.
+    if studio:
+        karaoke_opts = dict(
+            alignment=alignment, preset=req.preset, show_orbit=req.show_orbit,
+            show_heart=req.show_heart, show_streaks=req.show_streaks,
+            longform_mode=video_type == "long" if req.longform_mode is None else req.longform_mode,
+            highlight_color=req.highlight_color if "highlight_color" in req.model_fields_set else None,
+            fontsize=req.font_size if "font_size" in req.model_fields_set else 24,
+        )
+    else:
+        karaoke_opts = dict(
+            alignment=alignment, fontsize=req.font_size, font_name=req.font_name,
+            font_color=req.font_color, border_color=req.border_color,
+            border_width=req.border_width, highlight_color=req.highlight_color,
+            bg_color=req.bg_color, bg_opacity=req.bg_opacity,
+            effect=req.effect, base_opacity=req.base_opacity, uppercase=req.uppercase,
+            preset=req.preset,
+        )
+        if req.preset == "neon_tube":
+            karaoke_opts["frame_size"] = frame_size
     if placement is not None:
         karaoke_opts["placement"] = placement
     # The Classic look, for the portrait ASS file (the SRT gets it at burn time).
@@ -3280,8 +3368,9 @@ async def _add_subtitles_locked(req: SubtitleRequest):
         border_width=req.border_width, bg_color=req.bg_color, bg_opacity=req.bg_opacity,
     )
 
+    output_path = None
     try:
-        # 1. Generate subtitle file (SRT, or karaoke ASS with word highlight)
+        # 1. Generate subtitle file (SRT, ASS or a Studio timeline).
         # Dubbed media must be transcribed from its current audio. The marker
         # survives later clean-source edits through the v2 layer entry.
         is_dubbed = (
@@ -3303,6 +3392,9 @@ async def _add_subtitles_locked(req: SubtitleRequest):
                 )
             subtitle_start = 0
             subtitle_end = assembled_duration
+            if studio:
+                # An edit is a hard boundary even when both sides contain speech.
+                karaoke_opts["cuts"] = [segment["end"] for segment in subtitle_transcript["segments"]]
 
         if is_dubbed:
             print(f"🎙️ Dubbed video detected, transcribing audio for subtitles...")
@@ -3321,7 +3413,7 @@ async def _add_subtitles_locked(req: SubtitleRequest):
             loop = asyncio.get_event_loop()
             success = await loop.run_in_executor(None, run_transcribe_srt)
         elif is_karaoke or placement is not None:
-            generate = generate_ass if is_karaoke else generate_classic_ass
+            generate = generate_studio if studio else generate_ass if is_karaoke else generate_classic_ass
             opts = karaoke_opts if is_karaoke else classic_opts
             success = generate(subtitle_transcript, subtitle_start, subtitle_end, srt_path, **opts)
             if success:
@@ -3351,6 +3443,7 @@ async def _add_subtitles_locked(req: SubtitleRequest):
             "style": req.style,
             "effect": req.effect,
             "preset": req.preset,
+            "options": req.model_dump(exclude={"job_id", "clip_index", "input_filename"}, exclude_unset=True),
         }
         if hook_variants:
             candidate_entry["subtitle"]["hook_variants"] = hook_variants
@@ -3367,25 +3460,198 @@ async def _add_subtitles_locked(req: SubtitleRequest):
     except HTTPException:
         raise
     except Exception as e:
+        if studio:
+            # Only this generation's uncommitted files. A failed restyle
+            # leaves the previous timeline and rendered video in use.
+            for path in (srt_path, *hook_variant_paths.values(), output_path):
+                if path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            if isinstance(e, studio_captions.BrowserUnavailable):
+                raise HTTPException(status_code=503, detail=str(e)) from e
         print(f"❌ Subtitle Error: {e}")
         raise HTTPException(status_code=500, detail="Subtitle rendering failed. Check the server logs for details.")
 
-    # 3. Atomically persist the selected derivative for refresh, ZIP download,
-    # social posting and restart recovery.
-    new_video_url = f"/videos/{req.job_id}/{output_filename}"
-    await _commit_clip_layer_state(
-        req.job_id,
-        output_dir,
-        req.clip_index,
-        candidate_entry,
-        new_video_url,
-        metadata_path=json_files[0],
-    )
+    return candidate_entry
 
+
+class CreateShortsRequest(BaseModel):
+    source: Literal["original", "long", "unused"] = "original"
+    count: Optional[Literal[1, 3, 5, 10]] = None
+    length: Literal["auto", "15-30", "30-60"] = "auto"
+    layout: Literal["smart", "zoom", "split"] = "smart"
+    captions: Literal["inherit", "custom", "none"] = "none"
+    style: Optional[SubtitleOptions] = None
+
+
+def _inherited_style(folder, entry):
+    layer = entry.get("subtitle")
+    if not layer:
+        return None
+    # Current layers retain the original validated controls. Older Studio
+    # layers store their colours and decorations in the Canvas plan.
+    options = layer.get("options")
+    if options is None:
+        burn = layer.get("burn_opts") or {}
+        options = {k: v for k, v in burn.items() if k in SubtitleOptions.model_fields}
+        options.update(preset=layer.get("preset", "custom"), style=layer.get("style", "classic"),
+                       effect=layer.get("effect", "none"), font_size=burn.get("fontsize", 16))
+        if layer.get("path", "").endswith(".captions"):
+            timeline = _read_json(_storage_path(folder, layer["path"])) or {}
+            saved = timeline.get("settings") or {}
+            if saved.get("preset") not in studio_captions.PRESETS:
+                return None
+            options.update(preset=saved["preset"], font_size=saved.get("size", 24),
+                           show_heart=saved.get("showHeart", True), show_orbit=saved.get("showOrbit", True),
+                           show_streaks=saved.get("showStreaks", True))
+            if saved.get("color"):
+                options["highlight_color"] = saved["color"]
+    # Preserve the appearance but place and time it for a Short.
+    try:
+        return SubtitleOptions(**{**options, "longform_mode": False, "position": "auto"})
+    except ValueError:
+        return None
+
+
+def _short_source(job, folder):
+    """Use only the server's own upload or the retained download for this job."""
+    upload = job.get("input_path")
+    recorded = upload or (job.get("artifacts") or {}).get("source_video")
+    if not recorded:
+        return None
+    name = os.path.basename(recorded)
+    if upload and not name.startswith(job["job_id"] + "_"):
+        return None
+    target = _storage_path(UPLOAD_DIR if upload else folder, name)
+    if os.path.isfile(target) and os.path.normcase(os.path.abspath(recorded)) == os.path.normcase(target):
+        return target
+    return None
+
+
+def _short_parent(job_id, clip_index):
+    job = _get_job(_safe_id(job_id))
+    if not job or job.get("status") != "completed":
+        raise HTTPException(409, "A completed long video is required.")
+    clips = (job.get("result") or {}).get("clips", [])
+    if not 0 <= clip_index < len(clips) or clips[clip_index].get("video_type") != "long":
+        raise HTTPException(404, "Long video not found.")
+    folder = _storage_path(OUTPUT_DIR, job_id)
+    clip = clips[clip_index]
+    _, layer = _resolve_clip_layer_state(folder, clip_index, clip)
+    return job, folder, clip, layer
+
+
+def _short_batches(job_id):
+    return sorted((job for job in jobs.values() if job.get("parent_job_id") == job_id),
+                  key=lambda job: job["created_at"], reverse=True)
+
+
+@app.get("/api/jobs/{job_id}/clips/{clip_index}/shorts")
+async def list_short_batches(job_id: str, clip_index: int):
+    parent, folder, clip, entry = _short_parent(job_id, clip_index)
+    inherited = _inherited_style(folder, entry)
+    batches = []
+    for job in _short_batches(job_id):
+        if job["parent_clip_index"] != clip_index:
+            continue
+        batch = {key: job.get(key) for key in (
+            "job_id", "status", "short_source", "requested_count", "progress_percent",
+            "phase_label", "error_summary",
+        )}
+        batch["clips"] = (job.get("result") or {}).get("clips", [])
+        batches.append(batch)
+    clean = entry.get("clean_source")
+    long_ok = (clean and os.path.isfile(_storage_path(folder, clean)) and
+               entry.get("transcript_source") != "media" and not clean.startswith(("translated_", "subtitled_")))
     return {
-        "success": True,
-        "new_video_url": new_video_url
+        "original": bool(_short_source(parent, folder)),
+        "long": bool(long_ok and clip.get("segments")),
+        "preview_url": f"/videos/{job_id}/{clean}" if long_ok else None,
+        "duration": parent.get("video_duration_seconds"),
+        "preset": inherited.preset if inherited else None,
+        "batches": batches,
     }
+
+
+@app.post("/api/jobs/{job_id}/clips/{clip_index}/shorts")
+async def create_short_batch(job_id: str, clip_index: int, req: CreateShortsRequest,
+                             x_gemini_key: Optional[str] = Header(None, alias="X-Gemini-Key")):
+    if not x_gemini_key or not x_gemini_key.strip():
+        raise HTTPException(400, "Gemini API key is required.")
+    _safe_id(job_id)
+    async with _get_job_state_lock(job_id):
+        parent, folder, clip, entry = _short_parent(job_id, clip_index)
+        children = _short_batches(job_id)
+        if any(c["status"] in ACTIVE_JOB_STATUSES or c["status"] == "stalled" for c in children):
+            raise HTTPException(409, "Shorts are already being created for this video.")
+        _check_job_capacity()
+        files = glob.glob(os.path.join(folder, "*_metadata.json"))
+        if not files:
+            raise HTTPException(410, "The original transcript is no longer available.")
+        metadata_path = _storage_path(folder, os.path.basename(files[0]))
+        metadata = _read_json(metadata_path) or {}
+        container, index, kind = _lookup_metadata_clip(metadata, clip_index, clip)
+        if kind != "long":
+            raise HTTPException(404, "Long video not found.")
+        segments = container[index].get("segments") or []
+        if not (metadata.get("transcript") or {}).get("segments"):
+            raise HTTPException(410, "No saved source transcript.")
+        source = _short_source(parent, folder)
+        duration = parent.get("video_duration_seconds")
+        if req.source == "long":
+            source = _clean_source_path(folder, entry)
+            if entry.get("transcript_source") == "media" or os.path.basename(source).startswith(("translated_", "subtitled_")):
+                raise HTTPException(409, "This edit has no matching clean video and transcript.")
+            duration = clip.get("duration") or clip.get("end")
+        if not source or not duration:
+            raise HTTPException(410, "Source unavailable. Choose another video source.")
+
+        style = None
+        if req.captions == "inherit":
+            style = _inherited_style(folder, entry)
+            if not style:
+                raise HTTPException(409, "No saved caption style. Choose a new one.")
+        elif req.captions == "custom":
+            style = req.style
+            if style is None:
+                raise HTTPException(422, "Choose a caption style first.")
+
+        used = [(c["start"], c["end"]) for c in metadata.get("shorts", [])]
+        for child in children:
+            for short in (child.get("result") or {}).get("clips", []):
+                used.extend(short.get("source_ranges", []))
+        try:
+            search = ShortSearch(req.source, segments, duration, used, req.length, req.count)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(409, "The edit timeline is missing or invalid.") from exc
+        if not search.available:
+            raise HTTPException(409, "No unused scenes fit. Try a shorter length or another source.")
+
+        batch_id = str(uuid.uuid4())
+        output = _storage_path(OUTPUT_DIR, batch_id)
+        config = {
+            "source": req.source, "count": req.count, "length": req.length, "layout": req.layout,
+            "style": style.model_dump(exclude_unset=True) if style is not None else None,
+            "metadata": metadata_path, "input": source, "segments": segments, "duration": duration,
+            "used": used,
+        }
+        os.mkdir(output)
+        _safe_write_json(os.path.join(output, "shorts_request.json"), config)
+        child = _build_job_state(batch_id, output_dir=output, source_type="long_video",
+                                 input_path=source)
+        child.update({
+            "parent_job_id": job_id, "parent_clip_index": clip_index, "short_source": req.source,
+            "requested_count": req.count, "video_type": "shorts",
+            "cmd": [sys.executable, "-u", "shorts_worker.py", output],
+            "env": {**os.environ, "GEMINI_API_KEY": x_gemini_key.strip()},
+            "execution_id": uuid.uuid4().hex,
+        })
+        jobs[batch_id] = child
+        _append_log(batch_id, "Shorts queued from existing video.", important=True)
+        job_queue.put_nowait(batch_id)
+        return {"job_id": batch_id, "status": "queued"}
 
 
 class RemoveLayerRequest(BaseModel):
@@ -3514,6 +3780,18 @@ async def download_all_clips(job_id: str):
             path = _storage_path(output_dir, filename)
             if filename and os.path.exists(path) and os.path.getsize(path) > 0:
                 files.append((f"{prefix}_{i + 1:02d}_{os.path.basename(path)}", path))
+
+    # A parent download includes the current versions of its derived
+    # Shorts. Each batch also retains its own independent download.
+    for batch_index, batch in enumerate(reversed(_short_batches(job_id)), start=1):
+        if batch.get("status") not in TERMINAL_JOB_STATUSES:
+            continue
+        folder = _storage_path(OUTPUT_DIR, _safe_id(batch["job_id"]))
+        for index, clip in enumerate((batch.get("result") or {}).get("clips", []), start=1):
+            name = _filename_from_clip(clip)
+            path = _storage_path(folder, name)
+            if os.path.isfile(path) and os.path.getsize(path):
+                files.append((f"shorts_{batch_index:02d}/{index:02d}_{name}", path))
 
     if not files:
         raise HTTPException(status_code=404, detail="No clip files found for this job")

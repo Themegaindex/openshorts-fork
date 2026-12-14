@@ -3,7 +3,10 @@ import { Sparkles, Youtube, Instagram, ChevronDown, Check, Activity, LayoutDashb
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
 import ResultCard from './components/ResultCard';
+import LongVideoResult from './components/LongVideoResult';
+import { useShortBatches } from './useShortBatches';
 import SubtitleModal from './components/SubtitleModal';
+import { subtitleRequest } from './captions/subtitleRequest';
 import ProcessingAnimation from './components/ProcessingAnimation';
 import { getApiUrl } from './config';
 import { readApiError } from './apiError';
@@ -290,6 +293,7 @@ function App() {
   const [jobId, setJobId] = useState(null);
   const [status, setStatus] = useState('idle'); // idle, queued, processing, stalled, complete, error, archived
   const [results, setResults] = useState(null);
+  const shortBatches = useShortBatches(jobId, status === 'complete' ? results?.clips : null);
   const [logs, setLogs] = useState([]);
   const [logsVisible, setLogsVisible] = useState(true);
   const [logMode, setLogMode] = useState('important');
@@ -728,6 +732,11 @@ function App() {
   };
 
   const handleReset = () => {
+    if (shortBatches.active) {
+      setActiveTab('dashboard');
+      if (shortBatches.error) shortBatches.refresh();
+      return;
+    }
     // Don't leave an orphaned job burning CPU on the server.
     if (jobId && ['queued', 'processing', 'stalled'].includes(status)) {
       cancelJobOnServer(jobId);
@@ -752,13 +761,8 @@ function App() {
   };
 
   const handleBulkSubtitles = async (options) => {
-    const clips = results?.clips || [];
-    const subtitleClipIndices = clips
-      .map((clip, index) => ({ clip, index }))
-      .filter(({ clip }) => clip?.video_type !== 'long')
-      .map(({ index }) => index);
-    if (!jobId || subtitleClipIndices.length === 0) return;
-    const total = subtitleClipIndices.length;
+    if (!jobId || !bulkTargets.length) return;
+    const total = bulkTargets.length;
     const failed = [];
     bulkCancelRef.current = false;
     setBulkSubResult(null);
@@ -769,40 +773,21 @@ function App() {
     let processed = 0;
     for (let position = 0; position < total; position++) {
       if (bulkCancelRef.current) break;
-      const i = subtitleClipIndices[position];
+      const { index: i, jobId: targetId } = bulkTargets[position];
       setBulkSubProgress({ running: true, current: position + 1, total, errors: failed.length });
       try {
         const res = await fetch(getApiUrl('/api/subtitle'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            job_id: jobId,
-            clip_index: i,
-            position: options.position,
-            font_size: options.fontSize,
-            font_name: options.fontName,
-            font_color: options.fontColor,
-            border_color: options.borderColor,
-            border_width: options.borderWidth,
-            bg_color: options.bgColor,
-            bg_opacity: options.bgOpacity,
-            style: options.style,
-            preset: options.preset,
-            highlight_color: options.highlightColor,
-            effect: options.effect,
-            base_opacity: options.baseOpacity,
-            uppercase: options.uppercase,
-            // no input_filename: the server picks the clip's current video and
-            // replaces existing subtitles instead of stacking them
-          }),
+          body: JSON.stringify(subtitleRequest(targetId, i, options)),
         });
         if (!res.ok) {
           // Failures used to be counted and then silently dropped, so a run
           // where half the clips failed still looked like a clean success.
-          failed.push({ index: i, message: await readApiError(res) });
+          failed.push({ index: position, message: await readApiError(res) });
         }
       } catch (e) {
-        failed.push({ index: i, message: e.message || 'Network error' });
+        failed.push({ index: position, message: e.message || 'Network error' });
       }
       processed += 1;
     }
@@ -812,6 +797,7 @@ function App() {
     setBulkSubProgress({ running: false, current: processed, total, errors: failed.length });
     setBulkSubResult({ total, processed, failed, cancelled });
     if (failed.length === 0 && !cancelled) setShowBulkSubtitles(false);
+    shortBatches.refresh();
     // One targeted refresh so the cards pick up the new video_urls
     // (replaces the old permanent 2s poll loop in 'complete').
     try {
@@ -868,8 +854,11 @@ function App() {
   }));
 
   const renderedLogs = displayLogs.length > 0 ? displayLogs : fallbackLogs;
-  // handleBulkSubtitles skips long edits, so the button must not count them.
-  const bulkShortCount = (results?.clips || []).filter((clip) => clip?.video_type !== 'long').length;
+  const bulkTargets = (results?.clips || [])
+    .map((clip, index) => ({ clip, index, jobId }))
+    .filter(({ clip }) => clip?.video_type !== 'long')
+    .concat(shortBatches.ready);
+  const videoCount = (results?.clips?.length || 0) + shortBatches.ready.length;
   const progressPercent = Number(jobMeta?.progress_percent || 0);
   const phaseLabel = jobMeta?.phase_label || (status === 'queued' ? 'Queued' : status === 'processing' ? 'Processing' : 'Idle');
   const isTerminalJob = status === 'complete' || status === 'error' || status === 'archived';
@@ -923,9 +912,12 @@ function App() {
             {status !== 'idle' && (
               <button
                 onClick={handleReset}
+                title={shortBatches.active ? 'Laufende Shorts unter dem Long Video ansehen oder abbrechen' : undefined}
                 className="flex items-center gap-2 text-sm text-zinc-400 hover:text-white transition-colors"
               >
-                {['queued', 'processing', 'stalled'].includes(status) ? (
+                {shortBatches.active ? (
+                  <><Loader2 className="animate-spin" size={16} /> {shortBatches.error ? 'Shorts-Status prüfen' : 'Shorts laufen'}</>
+                ) : ['queued', 'processing', 'stalled'].includes(status) ? (
                   <>
                     <X size={16} />
                     <span className="hidden sm:inline">Stop & New</span>
@@ -1420,17 +1412,17 @@ function App() {
 
               {/* Right Panel: Results Grid */}
               <div className={`${status === 'complete' ? 'w-full md:w-[70%] lg:w-[75%]' : 'w-full md:w-[45%] lg:w-[40%]'} h-full flex flex-col bg-background p-6 transition-all duration-700 ease-in-out`}>
-                <h2 className="text-lg font-semibold mb-6 flex items-center gap-2 shrink-0">
+                <h2 className="text-lg font-semibold mb-6 flex flex-wrap items-center gap-2 shrink-0">
                   <Sparkles className="text-yellow-400" size={20} />
                   Generated Videos
                   {results?.clips?.length > 0 && (
                     <span className="text-xs bg-white/10 text-white px-2 py-0.5 rounded-full ml-auto">
-                      {results.clips.length} {results.clips.length === 1 ? 'Video' : 'Videos'}
+                      {videoCount} {videoCount === 1 ? 'Video' : 'Videos'}
                     </span>
                   )}
                   {status === 'complete' && results?.clips?.length > 0 && (
                     <>
-                      {results.clips.some((clip) => clip.video_type !== 'long') && (
+                      {bulkTargets.length > 0 && (
                         <button
                           onClick={() => setShowBulkSubtitles(true)}
                           disabled={bulkSubProgress.running}
@@ -1470,10 +1462,12 @@ function App() {
                 <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
                   {results && results.clips && results.clips.length > 0 ? (
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'}`}>
-                      {results.clips.map((clip, i) => (
-                        <ResultCard
+                      {results.clips.map((clip, i) => {
+                        const Card = clip.video_type === 'long' && status === 'complete' ? LongVideoResult : ResultCard;
+                        return <Card
                           key={`${i}-${clip.video_url || ''}`}
                           clip={clip}
+                          shortBatches={shortBatches}
                           index={i}
                           jobId={jobId}
                           uploadPostKey={uploadPostKey}
@@ -1483,8 +1477,8 @@ function App() {
                           onVersionChange={handleClipVersionChange}
                           onPlay={(time) => handleClipPlay(time)}
                           onPause={handleClipPause}
-                        />
-                      ))}
+                        />;
+                      })}
                     </div>
                   ) : (
                     status === 'processing' || status === 'queued' ? (
@@ -1543,8 +1537,8 @@ function App() {
           onClose={() => { setShowBulkSubtitles(false); setBulkSubResult(null); }}
           onGenerate={handleBulkSubtitles}
           isProcessing={bulkSubProgress.running}
-          videoUrl={results?.clips?.[0]?.video_url ? getApiUrl(results.clips[0].video_url) : undefined}
-          bulkCount={bulkShortCount}
+          videoUrl={bulkTargets.length ? getApiUrl(bulkTargets[0].clip.video_url) : undefined}
+          bulkCount={bulkTargets.length}
           bulkProgress={bulkSubProgress}
           bulkResult={bulkSubResult}
           onCancelBulk={() => { bulkCancelRef.current = true; }}

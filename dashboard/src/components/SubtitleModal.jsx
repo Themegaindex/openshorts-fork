@@ -1,5 +1,8 @@
 import React, { useState } from 'react';
 import { X, Type, Loader2 } from 'lucide-react';
+import StudioCaption from './StudioCaption';
+
+const STUDIO_PRESETS = window.OpenShortsCaptions.presets;
 
 const FONT_OPTIONS = [
     { value: 'Verdana', label: 'Verdana' },
@@ -189,8 +192,8 @@ const SignaturePreview = ({ preset, compact = false, fontName, fontSize }) => {
 };
 
 export default function SubtitleModal({
-    isOpen, onClose, onGenerate, isProcessing, videoUrl, bulkCount = 0,
-    bulkProgress = null, bulkResult = null, onCancelBulk = null,
+    isOpen, onClose, onGenerate, isProcessing, videoUrl, isLong = false, bulkCount = 0,
+    bulkProgress = null, bulkResult = null, onCancelBulk = null, chooseOnly = false,
 }) {
     const saved = React.useMemo(loadSavedStyle, []);
     const [position, setPosition] = useState(saved?.position ?? 'auto');
@@ -209,6 +212,12 @@ export default function SubtitleModal({
     const [uppercase, setUppercase] = useState(saved?.uppercase ?? false);
     const [activePreset, setActivePreset] = useState(saved?.activePreset ?? null);
     const [videoAspect, setVideoAspect] = useState(9 / 16);
+    const [showOrbit, setShowOrbit] = useState(saved?.showOrbit ?? true);
+    const [showHeart, setShowHeart] = useState(saved?.showHeart ?? true);
+    const [showStreaks, setShowStreaks] = useState(saved?.showStreaks ?? true);
+    const modeKey = isLong ? 'long' : 'short';
+    const [longformMode, setLongformMode] = useState(saved?.studioModes?.[modeKey] ?? isLong);
+    const [studioColors, setStudioColors] = useState(saved?.studioColors ?? {});
 
     if (!isOpen) return null;
 
@@ -246,6 +255,16 @@ export default function SubtitleModal({
     // markCustom() - users dragged the dim slider and lost Neon Sweep without
     // noticing. Position, size and font DO apply, so those stay enabled.
     const signatureActive = preset !== 'custom';
+    const studio = STUDIO_PRESETS[preset];
+    const decoration = {
+        orbit_chrome: ['Orbit ring', showOrbit, setShowOrbit],
+        candy_pop: ['Heart', showHeart, setShowHeart],
+        redline: ['Speed lines', showStreaks, setShowStreaks],
+    }[preset];
+    const setStudioColor = color => {
+        setHighlightColor(color);
+        setStudioColors(previous => ({ ...previous, [preset]: color }));
+    };
     const drivenByPreset = signatureActive
         ? 'pointer-events-none select-none opacity-40'
         : '';
@@ -321,22 +340,26 @@ export default function SubtitleModal({
 
                 {/* Left: Preview */}
                 <div
-                    className="flex-1 w-full flex flex-col items-center justify-center bg-black rounded-lg border border-white/5 overflow-hidden relative max-h-[600px]"
+                    className={`${chooseOnly ? 'mx-auto w-auto h-[23vh] md:h-[65vh] shrink-0' : 'flex-1 w-full'} flex flex-col items-center justify-center bg-black rounded-lg border border-white/5 overflow-hidden relative max-h-[600px]`}
                     style={{ aspectRatio: videoAspect }}
                 >
                      <video
                         src={videoUrl}
-                        className="w-full h-full object-contain opacity-50"
+                        className={`w-full h-full ${chooseOnly ? 'object-cover' : 'object-contain'} ${studio ? '' : 'opacity-50'}`}
                         muted
                         playsInline
                         onLoadedMetadata={(event) => {
                             const { videoWidth, videoHeight } = event.currentTarget;
-                            if (videoWidth > 0 && videoHeight > 0) setVideoAspect(videoWidth / videoHeight);
+                            if (!chooseOnly && videoWidth > 0 && videoHeight > 0) setVideoAspect(videoWidth / videoHeight);
                         }}
                      />
 
                      {/* Subtitle Overlay Preview */}
-                     {portrait ? (
+                     {studio ? (
+                        <StudioCaption preset={preset} color={highlightColor} size={fontSize}
+                            longformMode={longformMode} showStreaks={showStreaks}
+                            showOrbit={showOrbit} showHeart={showHeart} aspect={videoAspect} position={position} />
+                     ) : portrait ? (
                         // A box with the video's own shape: with the 600 px cap the
                         // preview can be wider than the letterboxed video, and the
                         // safe-zone shares must be measured on the frame itself.
@@ -362,7 +385,66 @@ export default function SubtitleModal({
                         <Type className="text-primary" /> Auto Subtitles
                     </h3>
 
-                    <div className="space-y-5 flex-1">
+                    <div className="flex flex-col gap-5 flex-1">
+                        <section className="order-first">
+                            <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-zinc-400">Studio captions</h4>
+                            <div className="grid grid-cols-3 gap-2">
+                                {Object.entries(STUDIO_PRESETS).map(([id, look]) => (
+                                    <button key={id} type="button" aria-pressed={preset === id}
+                                        onClick={() => toggleSignaturePreset({
+                                            id, preset: id, style: 'karaoke', effect: 'none',
+                                            highlightColor: studioColors[id] ?? look.color,
+                                            fontName: 'Verdana', fontSize: studio ? fontSize : 24,
+                                            baseOpacity: 1, uppercase: false, borderWidth: 2,
+                                        })}
+                                        className={`rounded-xl border bg-zinc-950 px-1 pt-1.5 pb-2 text-[11px] font-semibold transition-colors ${preset === id ? 'border-primary text-primary' : 'border-white/10 text-zinc-300 hover:border-white/40'}`}>
+                                        <StudioCaption compact preset={id} color={studioColors[id] ?? look.color}
+                                            longformMode={longformMode} showStreaks={showStreaks}
+                                            showOrbit={showOrbit} showHeart={showHeart} />
+                                        {look.label}
+                                    </button>
+                                ))}
+                            </div>
+                            {studio && (
+                                <div className="mt-3 space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                                    <div className="flex items-center justify-between text-xs">
+                                        <span className="font-semibold text-white">Highlight color</span>
+                                        <button onClick={() => setStudioColor(studio.color)}
+                                            className="text-zinc-400 hover:text-white">Reset color</button>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {HIGHLIGHT_PRESETS.map(c => (
+                                            <button key={c.color} aria-label={c.label} title={c.label}
+                                                aria-pressed={highlightColor.toUpperCase() === c.color}
+                                                onClick={() => setStudioColor(c.color)}
+                                                className="h-6 w-6 rounded-full border-2 border-white/20 aria-pressed:border-white"
+                                                style={{ backgroundColor: c.color }} />
+                                        ))}
+                                        <label className="ml-auto flex cursor-pointer items-center gap-2 text-[11px] text-zinc-300">
+                                            {highlightColor.toUpperCase()}
+                                            <input type="color" aria-label="Custom highlight color" value={highlightColor}
+                                                onChange={event => setStudioColor(event.target.value)}
+                                                className="h-7 w-8 cursor-pointer bg-transparent" />
+                                        </label>
+                                    </div>
+                                    {decoration && (
+                                        <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3 text-xs font-medium text-white">
+                                            {decoration[0]}
+                                            <input type="checkbox" className="h-4 w-4 accent-primary"
+                                                checked={decoration[1]} onChange={e => decoration[2](e.target.checked)} />
+                                        </label>
+                                    )}
+                                    <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3 text-xs font-medium text-white">
+                                        Longform mode
+                                        <input type="checkbox" className="h-4 w-4 accent-primary"
+                                            checked={longformMode} onChange={e => setLongformMode(e.target.checked)} />
+                                    </label>
+                                    <p className="text-[11px] leading-snug text-zinc-400">
+                                        {longformMode ? 'Full phrases appear together with calmer motion.' : 'Words appear as they are spoken.'}
+                                    </p>
+                                </div>
+                            )}
+                        </section>
                         {/* High-fidelity multi-layer glow renderers */}
                         <div>
                             <div className="mb-2 flex items-end justify-between gap-3">
@@ -390,7 +472,7 @@ export default function SubtitleModal({
                                     </button>
                                 ))}
                             </div>
-                            {preset !== 'custom' && (
+                            {signatureActive && !studio && (
                                 <p className="mt-2 rounded-lg border border-cyan-300/10 bg-cyan-300/[0.04] px-3 py-2 text-[10px] leading-relaxed text-cyan-100/70">
                                     Colors, effect, dimming and casing are driven by this preset — those controls are greyed out below. Position, size and font still apply. Click the preset again for manual control.
                                 </p>
@@ -435,6 +517,7 @@ export default function SubtitleModal({
                         </div>
 
                         {/* Caption Style */}
+                        {!studio && <>
                         <div className={drivenByPreset} aria-disabled={signatureActive}>
                             <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider mb-2 block">Style</label>
                             <div className="grid grid-cols-2 gap-2">
@@ -521,8 +604,9 @@ export default function SubtitleModal({
                             </div>
                         )}
 
+                        </>}
                         {/* Position Selector */}
-                        <div>
+                        <div className={studio ? 'order-first' : ''}>
                             <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider mb-2 block">Position</label>
                             <div className="grid grid-cols-4 gap-2">
                                 {POSITIONS.map((pos) => (
@@ -541,7 +625,7 @@ export default function SubtitleModal({
                         </div>
 
                         {/* Text Size */}
-                        <div>
+                        <div className={studio ? 'order-first' : ''}>
                             <div className="flex items-center justify-between mb-2">
                                 <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">Text Size</label>
                                 <span className="text-[10px] text-zinc-500">{fontSize}</span>
@@ -549,7 +633,8 @@ export default function SubtitleModal({
                             <input
                                 type="range"
                                 min="14"
-                                max="40"
+                                max={studio ? 24 : 40}
+                                aria-label="Text size"
                                 value={fontSize}
                                 onChange={(e) => setFontSize(parseInt(e.target.value))}
                                 className="w-full accent-primary"
@@ -561,6 +646,7 @@ export default function SubtitleModal({
                         </div>
 
                         {/* Font Family */}
+                        {!studio && <>
                         <div>
                             <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider mb-2 block">Font</label>
                             <select
@@ -653,6 +739,7 @@ export default function SubtitleModal({
                                 </div>
                             )}
                         </div>
+                        </>}
                     </div>
 
                     {/* Bulk runs take minutes. The progress used to live on the
@@ -705,26 +792,29 @@ export default function SubtitleModal({
                         </div>
                     )}
 
+                    <div className={studio ? 'sticky bottom-0 z-10 bg-[#121214] pt-3 pb-1' : 'mt-6'}>
                     <button
                         onClick={() => {
-                            const settings = { position, fontSize, fontName, fontColor, borderColor, borderWidth, bgColor, bgOpacity, style, preset, highlightColor, effect, baseOpacity, uppercase };
-                            saveStyle({ ...settings, activePreset, styleVersion: STYLE_VERSION });
+                            const settings = { position, fontSize, fontName, fontColor, borderColor, borderWidth, bgColor, bgOpacity, style, preset, highlightColor, effect, baseOpacity, uppercase, showOrbit, showHeart, showStreaks, longformMode };
+                            const studioModes = { ...saved?.studioModes, [modeKey]: longformMode };
+                            saveStyle({ ...settings, studioModes, studioColors, activePreset, styleVersion: STYLE_VERSION });
                             onGenerate(settings);
                         }}
                         disabled={isProcessing}
-                        className="w-full py-4 mt-6 bg-gradient-to-r from-yellow-500 to-orange-500 hover:from-yellow-400 hover:to-orange-400 disabled:opacity-60 disabled:cursor-not-allowed text-black font-bold rounded-xl shadow-lg shadow-orange-500/20 transition-all active:scale-[0.98] flex items-center justify-center gap-2"
+                        className="w-full py-4 bg-gradient-to-r from-yellow-500 to-orange-500 hover:from-yellow-400 hover:to-orange-400 disabled:opacity-60 disabled:cursor-not-allowed text-black font-bold rounded-xl shadow-lg shadow-orange-500/20 transition-all active:scale-[0.98] flex items-center justify-center gap-2"
                     >
                         {isProcessing ? <Loader2 size={20} className="animate-spin" /> : <Type size={20} />}
                         {isProcessing
                             ? 'Generating...'
-                            : bulkCount > 0
+                            : chooseOnly ? 'Stil übernehmen' : bulkCount > 0
                                 ? `Apply to all ${bulkCount} clips`
                                 : 'Generate Subtitles'}
                     </button>
 
-                    <p className="text-[10px] text-zinc-500 text-center mt-3">
-                        Uses AI word-level timestamps to sync perfectly.
+                    <p className={`text-[10px] text-zinc-500 text-center mt-3 ${studio ? 'hidden sm:block' : ''}`}>
+                        {studio ? 'Preview uses sample text. The export follows your spoken words.' : 'Uses AI word-level timestamps to sync perfectly.'}
                     </p>
+                    </div>
                 </div>
             </div>
         </div>

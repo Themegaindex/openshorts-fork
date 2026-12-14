@@ -371,3 +371,85 @@ def test_a_failed_timeline_move_does_not_stop_the_rescue(monkeypatch, tmp_path):
     monkeypatch.setattr(app.shutil, "move", move)
     assert app._relocate_root_job_artifacts(job_id, str(tmp_path / job_id)) is True
     assert all((tmp_path / job_id / clip.name).exists() for clip in clips)
+
+
+@pytest.mark.parametrize("preset", [
+    "neon_noir", "tape_cut", "lumiere", "orbit_chrome", "candy_pop", "redline",
+])
+def test_studio_persists_word_timing_appearance_and_hook_slot(monkeypatch, tmp_path, preset):
+    job = "studio"
+    folder = _install_short_job(monkeypatch, tmp_path, job)
+    subtitle, path = _subtitle(
+        monkeypatch, job, (1080, 1920), preset=preset, highlight_color="#65E889",
+        show_orbit=False, show_heart=False, font_size=21,
+    )
+    assert path.suffix == ".captions"
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    assert plan["settings"] == {
+        "preset": preset, "color": "#65E889", "size": 21, "showOrbit": False, "showHeart": False,
+        "showStreaks": True, "longformMode": False,
+        "zone": {"side": .14, "top": .1, "bottom": .25},
+    }
+    assert [b["slot"] for b in plan["blocks"]] == ["middle", "bottom"]
+    assert plan["blocks"][0]["starts"] == pytest.approx([.2, .6, 1.0])
+    assert list(subtitle["hook_variants"]) == ["middle"]
+    variant = folder / subtitle["hook_variants"]["middle"]
+    with_hook = json.loads(variant.read_text(encoding="utf-8"))
+    plan["blocks"][0]["slot"] = "bottom"
+    assert with_hook == plan
+    _subtitle(monkeypatch, job, (1080, 1920), preset="neon_tube")
+    assert not path.exists() and not variant.exists()
+
+
+@pytest.mark.parametrize("kind,override,expected", [
+    ("long", None, True), ("long", False, False), ("short", True, True),
+])
+def test_studio_pacing_follows_clip_type_unless_overridden(monkeypatch, tmp_path, kind, override, expected):
+    _install_short_job(monkeypatch, tmp_path, "pace", video_type=kind)
+    _, path = _subtitle(monkeypatch, "pace", (1920, 1080), preset="redline",
+                        show_streaks=False, longform_mode=override)
+    settings = json.loads(path.read_text(encoding="utf-8"))["settings"]
+    assert settings["longformMode"] is expected
+    assert settings["showStreaks"] is False
+
+
+def test_studio_defaults_and_dub_use_the_same_plan(monkeypatch, tmp_path):
+    job = "dub-studio"
+    name = "translated_de_abcdef123456_show_clip_1.mp4"
+    _install_short_job(monkeypatch, tmp_path, job, clean_source=name)
+    calls = []
+
+    def fake_transcription(video, path, **opts):
+        calls.append((Path(video).name, opts))
+        Path(path).write_text("ok", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(app, "generate_srt_from_video", fake_transcription)
+    _subtitle(monkeypatch, job, (1080, 1920), preset="candy_pop", position="middle")
+    assert len(calls) == 1
+    assert calls[0][0] == name
+    options = calls[0][1]
+    assert options["preset"] == "candy_pop"
+    assert options["show_heart"] and options["show_orbit"]
+    assert options["fontsize"] == 24 and options["highlight_color"] is None
+    assert options["placement"].position == "middle"
+
+
+def test_studio_failed_restyle_keeps_last_render_and_cleans_partial_output(monkeypatch, tmp_path):
+    job = "studio-failure"
+    folder = _install_short_job(monkeypatch, tmp_path, job)
+    _subtitle(monkeypatch, job, (1080, 1920), preset="orbit_chrome")
+    previous = _store(job)
+    files = set(folder.iterdir())
+
+    def failed_render(_folder, _entry, output):
+        Path(output).write_bytes(b"partial")
+        raise app.studio_captions.BrowserUnavailable("Missing browser")
+
+    monkeypatch.setattr(app, "_render_stored_layers", failed_render)
+    with pytest.raises(app.HTTPException) as error:
+        asyncio.run(app._add_subtitles_locked(
+            app.SubtitleRequest(job_id=job, clip_index=0, preset="candy_pop")))
+    assert error.value.status_code == 503
+    assert _store(job) == previous
+    assert set(folder.iterdir()) == files

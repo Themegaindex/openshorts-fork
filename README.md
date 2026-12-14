@@ -36,6 +36,7 @@ CPU processing is available; supported GPU paths depend on your installed video/
 | Python | **3.11** for the documented setup and lightweight tests. |
 | Node.js | **Node 24 LTS recommended**, with npm. The locked Vite **8.3.6** declares `^20.19.0 \|\| >=22.12.0`. Node 18 is unsupported. |
 | FFmpeg | Both `ffmpeg` and `ffprobe` on `PATH`. |
+| Studio captions | A local Chromium, Chrome or Edge installation. Alternatively run `python -m playwright install chromium` in the backend environment. Docker includes Chromium. |
 | Git | Required to clone the project and reproduce historical comparisons. |
 | AI credentials | Configure the services needed by your selected workflow in dashboard Settings. |
 

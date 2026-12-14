@@ -24,6 +24,7 @@ WORKDIR /app
 # Install FFmpeg, OpenCV dependencies, and Node.js (for yt-dlp JS challenges)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    chromium \
     libgl1 \
     libglib2.0-0 \
     libsm6 \

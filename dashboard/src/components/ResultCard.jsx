@@ -3,10 +3,11 @@ import { Download, Share2, Instagram, Youtube, Video, CheckCircle, AlertCircle, 
 import { getApiUrl } from '../config';
 import { readApiError } from '../apiError';
 import SubtitleModal from './SubtitleModal';
+import { subtitleRequest } from '../captions/subtitleRequest';
 import HookModal from './HookModal';
 import TranslateModal from './TranslateModal';
 
-export default function ResultCard({ clip, index, jobId, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, onVersionChange, onPlay, onPause }) {
+export default function ResultCard({ clip, index, jobId, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, onVersionChange, onPlay, onPause, shortsAction }) {
     const isLong = clip.video_type === 'long';
     const [showModal, setShowModal] = useState(false);
     const [showSubtitleModal, setShowSubtitleModal] = useState(false);
@@ -111,25 +112,7 @@ export default function ResultCard({ clip, index, jobId, uploadPostKey, uploadUs
             const res = await fetch(getApiUrl('/api/subtitle'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    job_id: jobId,
-                    clip_index: index,
-                    position: options.position,
-                    font_size: options.fontSize,
-                    font_name: options.fontName,
-                    font_color: options.fontColor,
-                    border_color: options.borderColor,
-                    border_width: options.borderWidth,
-                    bg_color: options.bgColor,
-                    bg_opacity: options.bgOpacity,
-                    style: options.style,
-                    preset: options.preset,
-                    highlight_color: options.highlightColor,
-                    effect: options.effect,
-                    base_opacity: options.baseOpacity,
-                    uppercase: options.uppercase,
-                    input_filename: currentVideoUrl.split('/').pop()
-                })
+                body: JSON.stringify(subtitleRequest(jobId, index, options, currentVideoUrl.split('/').pop()))
             });
 
             if (!res.ok) throw new Error(await readApiError(res));
@@ -560,7 +543,8 @@ export default function ResultCard({ clip, index, jobId, uploadPostKey, uploadUs
 
                 {/* Actions Footer */}
                 {isLong ? (
-                    <div className="mt-auto grid grid-cols-2 gap-3 border-t border-white/5 pt-4">
+                    <div className={`mt-auto grid grid-cols-2 gap-3 border-t border-white/5 pt-4 ${shortsAction ? 'sm:grid-cols-3' : ''}`}>
+                        {shortsAction}
                         <button
                             onClick={() => setShowSubtitleModal(true)}
                             disabled={isSubtitling}
@@ -747,6 +731,7 @@ export default function ResultCard({ clip, index, jobId, uploadPostKey, uploadUs
                     isOpen
                     onClose={() => setShowSubtitleModal(false)}
                     onGenerate={handleSubtitle}
+                    isLong={isLong}
                     isProcessing={isSubtitling}
                     videoUrl={currentVideoUrl}
                 />

@@ -160,7 +160,8 @@ def decide_scene_layout_detailed(face_samples, frame_width, layout_style="smart"
     robust signal on wide shots, where the short-range face model misses
     distant or profile faces entirely.
     layout_style: "smart" (split two-person shots), "zoom" (legacy
-    TRACK/GENERAL behavior) or "wide" (always the blurred wide layout).
+    TRACK/GENERAL behavior), "split" (prefer two stable speakers) or "wide"
+    (always the blurred wide layout).
 
     Returns a SceneLayoutDecision with confidence and evidence.  Smart mode is
     deliberately conservative: ambiguous multi-person evidence goes GENERAL,
@@ -208,6 +209,8 @@ def decide_scene_layout_detailed(face_samples, frame_width, layout_style="smart"
     duo_ratio = max(face_pair_ratio, person_pair_ratio)
 
     def pair_signal_is_stable(pair_count, pair_ratio, sample_count):
+        if layout_style == "split" and pair_count >= 2 and pair_ratio >= .4:
+            return True
         if sample_count >= LONG_SCENE_SAMPLE_THRESHOLD:
             return (
                 pair_count >= LONG_SCENE_MIN_PAIR_SAMPLES

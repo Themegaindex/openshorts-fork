@@ -20,4 +20,5 @@ uvicorn
 python-multipart
 httpx
 Pillow
+playwright>=1.56,<2
 beautifulsoup4

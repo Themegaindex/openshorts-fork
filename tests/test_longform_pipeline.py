@@ -444,6 +444,61 @@ def test_youtube_refusal_detection_ignores_unrelated_numbers(message):
     assert main._is_youtube_refusal(RuntimeError(message)) is False
 
 
+@pytest.mark.parametrize("cache_matches", [True, False])
+def test_short_search_reuses_only_matching_scores_and_checks_the_final_cut(monkeypatch, cache_matches):
+    from short_selection import ShortSearch
+
+    monkeypatch.setattr(main, "JOB_REPORTER", _Reporter())
+    monkeypatch.setenv("GEMINI_API_KEY", "local-test")
+    transcript = _transcript(90)
+    transcript["segments"][0]["words"] = [
+        {"word": f" Wort{i}", "start": i, "end": i + .8} for i in range(90)
+    ]
+    scores = [{"id": "window_001", "start": 0, "end": 90, "score": 92}]
+    windows = main._build_transcript_windows(transcript, 90)
+    score = MagicMock(return_value=(scores, {"window_001"}, set(), [], []))
+    monkeypatch.setattr(main, "_run_score_stage", score)
+    if not cache_matches:
+        windows[0]["text"] = "previous transcript"
+
+    def detail(mode, payload, **_kwargs):
+        assert mode == "detail"
+        detail_window, = payload["windows"]
+        assert detail_window["start"] == 30
+        assert detail_window["min_seconds"] == 30
+        assert all(w["s"] >= 30 for w in detail_window["words"])
+        return {"payload": {"shorts": [
+            {"start": 28, "end": 59, "predicted_score": 99},
+            {"start": 36, "end": 68, "predicted_score": 84},
+        ]}}
+
+    monkeypatch.setattr(main, "_call_gemini_worker", detail)
+    search = ShortSearch("unused", [{"start": 0, "end": 30}], 90, [], "30-60", 1)
+    result = main.get_viral_clips(transcript, 90, search=search, cached_scores={
+        "windows": windows, "scored_windows": scores,
+    })
+    assert score.call_count == int(not cache_matches)
+    clip, = result["clips_data"]["shorts"]
+    assert clip["predicted_score"] == 84 and clip["start"] >= 30
+    assert clip["source_ranges"] == [(clip["start"], clip["end"])]
+
+
+def test_derived_shorts_check_window_before_deduplication():
+    from short_selection import ShortSearch
+
+    windows = [{"id": "early", "start": 0, "end": 110}, {"id": "late", "start": 400, "end": 530}]
+    clips = [{"source_window_id": name, "start": 10, "end": 28, "predicted_score": 90}
+             for name in ("late", "early")]
+    words = [{"s": i, "e": i + .8, "w": " Wort"} for i in range(530)]
+    for proposals in (clips, clips[::-1]):
+        selected = main._normalize_shorts_payload(
+            {"shorts": proposals}, 530, words, search=ShortSearch("original", [], 530, []),
+            detail_windows=windows,
+        )
+        clip, = selected["shorts"]
+        assert clip["source_window_id"] == "early"
+
+
 def test_detail_failure_keeps_score_data_for_auto_longform(monkeypatch):
     reporter = _Reporter()
     monkeypatch.setattr(main, "JOB_REPORTER", reporter)

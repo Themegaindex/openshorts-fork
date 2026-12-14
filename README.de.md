@@ -36,6 +36,7 @@ CPU-Verarbeitung ist möglich; GPU-Pfade hängen von der installierten Video-/ML
 | Python | **3.11** für die beschriebene Einrichtung und schlanke Tests. |
 | Node.js | **Node 24 LTS empfohlen**, mit npm. Das fixierte Vite **8.3.6** verlangt `^20.19.0 \|\| >=22.12.0`. Node 18 wird nicht unterstützt. |
 | FFmpeg | `ffmpeg` und `ffprobe` müssen auf `PATH` liegen. |
+| Studio-Untertitel | Lokales Chromium, Chrome oder Edge. Alternativ im Backend-Environment `python -m playwright install chromium` ausführen. Docker enthält Chromium. |
 | Git | Für Clone und historische Vergleiche. |
 | KI-Zugangsdaten | Die für den gewählten Workflow benötigten Dienste in den Dashboard-Einstellungen konfigurieren. |
 
